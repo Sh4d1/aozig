@@ -1,14 +1,14 @@
 const std = @import("std");
-const time = std.time;
+const Io = std.Io;
 const A = std.mem.Allocator;
 
 /// Default heap size for day solutions (100MB)
 pub const default_heap_size: usize = 100 * 1024 * 1024;
 
 /// Executes Advent of Code day solutions with timing information.
-pub fn run(comptime days: anytype) !void {
-    const args = try std.process.argsAlloc(std.heap.page_allocator);
-    defer std.process.argsFree(std.heap.page_allocator, args);
+pub fn run(init: std.process.Init, comptime days: anytype) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var day: ?usize = null;
     if (args.len > 1) {
@@ -21,10 +21,10 @@ pub fn run(comptime days: anytype) !void {
             defer std.heap.page_allocator.free(buffer);
             var fba = std.heap.FixedBufferAllocator.init(buffer);
 
-            return bench(days, fba.allocator(), nruns);
+            return bench(io, days, fba.allocator(), nruns);
         }
         if (std.mem.eql(u8, args[1], "heap")) {
-            return heap(days);
+            return heap(io, days);
         }
         day = try std.fmt.parseInt(usize, args[1], 10);
     }
@@ -36,7 +36,7 @@ pub fn run(comptime days: anytype) !void {
             should_run = requested == info.day;
         }
         if (should_run) {
-            const input_data = try readInput(info.input_path);
+            const input_data = try readInput(io, info.input_path);
             defer std.heap.page_allocator.free(input_data);
 
             const buffer = try std.heap.page_allocator.alloc(u8, default_heap_size);
@@ -44,9 +44,9 @@ pub fn run(comptime days: anytype) !void {
             var fba = std.heap.FixedBufferAllocator.init(buffer);
 
             if (day) |_| {
-                _ = try runDay(fba.allocator(), info.module, info.day, input_data, true);
+                _ = try runDay(io, fba.allocator(), info.module, info.day, input_data, true);
             } else {
-                total += try runDay(fba.allocator(), info.module, info.day, input_data, true);
+                total += try runDay(io, fba.allocator(), info.module, info.day, input_data, true);
             }
         }
     }
@@ -56,38 +56,38 @@ pub fn run(comptime days: anytype) !void {
     }
 }
 
-fn runDay(alloc: A, comptime module: type, comptime day: usize, data: []const u8, comptime print: bool) !i128 {
+fn runDay(io: Io, alloc: A, comptime module: type, comptime day: usize, data: []const u8, comptime print: bool) !i128 {
     if (@hasDecl(module, "alloc")) {
         module.alloc = alloc;
     }
 
     if (print) std.debug.print("day{any}:", .{day});
 
-    const start = time.nanoTimestamp();
+    const start = now(io);
     const input = try module.parse(data);
-    const parse = time.nanoTimestamp() - start;
+    const parse = elapsed(io, start);
     if (print) std.debug.print(" parsing:{d:.5}ms", .{@as(f64, @floatFromInt(parse)) / 1000000.0});
 
-    const startp1 = time.nanoTimestamp();
+    const startp1 = now(io);
     const s1 = module.solve1(input);
-    const p1 = time.nanoTimestamp() - startp1;
+    const p1 = elapsed(io, startp1);
     if (print) std.debug.print(" p1:{d:.5}ms", .{@as(f64, @floatFromInt(p1)) / 1000000.0});
 
     if (@hasDecl(module, "parse2")) {
-        const startparse2 = time.nanoTimestamp();
+        const startparse2 = now(io);
         const input2 = try module.parse2(data);
-        const parse2 = time.nanoTimestamp() - startparse2;
+        const parse2 = elapsed(io, startparse2);
         if (print) std.debug.print(" parsing2:{d:.5}ms", .{@as(f64, @floatFromInt(parse2)) / 1000000.0});
-        const startp2 = time.nanoTimestamp();
+        const startp2 = now(io);
         const s2 = module.solve2(input2);
-        const p2 = time.nanoTimestamp() - startp2;
+        const p2 = elapsed(io, startp2);
         if (print) std.debug.print(" p2:{d:.5}ms\n", .{@as(f64, @floatFromInt(p2)) / 1000000.0});
         if (print) std.debug.print("day{any}: p1: {any} p2: {any}\n", .{ day, s1, s2 });
         return parse + p1 + parse2 + p2;
     } else {
-        const startp2 = time.nanoTimestamp();
+        const startp2 = now(io);
         const s2 = module.solve2(input);
-        const p2 = time.nanoTimestamp() - startp2;
+        const p2 = elapsed(io, startp2);
         if (print) std.debug.print(" p2:{d:.5}ms\n", .{@as(f64, @floatFromInt(p2)) / 1000000.0});
         if (print) std.debug.print("day{any}: p1: {any} p2: {any}\n", .{ day, s1, s2 });
         return parse + p1 + p2;
@@ -104,7 +104,7 @@ const DayBench = struct {
 };
 
 /// Runs statistical benchmarks on all day solutions.
-pub fn bench(comptime days: anytype, alloc: A, n: usize) !void {
+pub fn bench(io: Io, comptime days: anytype, alloc: A, n: usize) !void {
     var res = std.mem.zeroes([days.len]DayBench);
     var totals_list: std.array_list.Aligned(i128, null) = .empty;
     defer totals_list.deinit(alloc);
@@ -117,18 +117,18 @@ pub fn bench(comptime days: anytype, alloc: A, n: usize) !void {
         var runs_list: std.array_list.Aligned(i128, null) = .empty;
         defer runs_list.deinit(alloc);
 
-        const input_data = try readInput(info.input_path);
+        const input_data = try readInput(io, info.input_path);
         defer std.heap.page_allocator.free(input_data);
 
         for (0..n - 1) |j| {
             var arena = std.heap.ArenaAllocator.init(alloc);
-            const t = try runDay(arena.allocator(), info.module, info.day, input_data, false);
+            const t = try runDay(io, arena.allocator(), info.module, info.day, input_data, false);
             arena.deinit();
             try runs_list.append(alloc, t);
             totals[j] += t;
         }
         const runs = try runs_list.toOwnedSlice(alloc);
-        std.sort.insertion(i128, runs, void{}, std.sort.asc(i128));
+        std.sort.insertion(i128, runs, {}, std.sort.asc(i128));
 
         var b = DayBench{
             .min = 0,
@@ -167,7 +167,7 @@ pub fn bench(comptime days: anytype, alloc: A, n: usize) !void {
         });
         std.debug.print("├────────┼────────────┼────────────┼────────────┼────────────┼────────────┤\n", .{});
     }
-    std.sort.insertion(i128, totals, void{}, std.sort.asc(i128));
+    std.sort.insertion(i128, totals, {}, std.sort.asc(i128));
     var max: i128 = 0;
     var min: i128 = 0;
     const median: i128 = totals[totals.len / 2];
@@ -195,7 +195,7 @@ pub fn bench(comptime days: anytype, alloc: A, n: usize) !void {
 
 /// Analyzes minimum heap requirements for each day solution.
 /// Uses binary search to find the smallest buffer size that allows successful execution.
-pub fn heap(comptime days: anytype) !void {
+pub fn heap(io: Io, comptime days: anytype) !void {
     const start_heap = 5000000;
     var good_heap: usize = start_heap;
     var bad_heap: usize = 0;
@@ -210,7 +210,7 @@ pub fn heap(comptime days: anytype) !void {
         h = start_heap;
         good_heap = h;
         bad_heap = 0;
-        const input_data = try readInput(info.input_path);
+        const input_data = try readInput(io, info.input_path);
         defer std.heap.page_allocator.free(input_data);
 
         const heap_size = while (true) {
@@ -219,7 +219,7 @@ pub fn heap(comptime days: anytype) !void {
             var fba = std.heap.FixedBufferAllocator.init(buffer);
             const alloc = fba.allocator();
 
-            if (runDay(alloc, info.module, info.day, input_data, false)) |_| {
+            if (runDay(io, alloc, info.module, info.day, input_data, false)) |_| {
                 good_heap = h;
                 h -= (good_heap - bad_heap) / 2;
             } else |_| {
@@ -236,8 +236,18 @@ pub fn heap(comptime days: anytype) !void {
     std.debug.print("total: {d:.3}MB\n", .{@as(f64, @floatFromInt(total)) / 1000000.0});
 }
 
-fn readInput(path: []const u8) ![]u8 {
-    var file = try std.fs.openFileAbsolute(path, .{ .mode = .read_only });
-    defer file.close();
-    return try file.readToEndAlloc(std.heap.page_allocator, std.math.maxInt(usize));
+fn readInput(io: Io, path: []const u8) ![]u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .unlimited) catch |err| {
+        std.debug.print("cannot read input {s}: {t}\n", .{ path, err });
+        return err;
+    };
+}
+
+fn now(io: Io) Io.Timestamp {
+    return Io.Timestamp.now(io, .awake);
+}
+
+/// Nanoseconds elapsed since `start`
+fn elapsed(io: Io, start: Io.Timestamp) i128 {
+    return start.untilNow(io, .awake).nanoseconds;
 }

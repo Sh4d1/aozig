@@ -234,7 +234,7 @@ test "iterator walks entire grid" {
     );
     defer grid.deinit(std.testing.allocator);
 
-    var seen = std.bit_set.IntegerBitSet(4).initEmpty();
+    var seen = std.bit_set.IntegerBitSet(4).empty;
     var it = grid.iter();
     while (it.next()) |item| {
         const idx = item.coord.row * grid.width + item.coord.col;

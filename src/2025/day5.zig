@@ -46,7 +46,7 @@ pub fn solve1(input: T) !usize {
 
 pub fn solve2(input: T) !u64 {
     const items = input.ranges;
-    std.sort.heap(Range, items, void{}, struct {
+    std.sort.heap(Range, items, {}, struct {
         fn less(_: void, a: Range, b: Range) bool {
             if (a.start == b.start) return a.end < b.end;
             return a.start < b.start;

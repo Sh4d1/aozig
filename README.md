@@ -1,8 +1,8 @@
 # aozig
 
-`aozig` is an Advent of Code wrapper for Zig projects. 
+`aozig` is an Advent of Code wrapper for Zig projects. It requires Zig 0.17.1 or later.
 
-This repository also includes 2023 & 2025 examples (`src/2023`, `src/2025`) so you can see a complete setup in action.
+This repository also includes solutions for 2023, 2025 and 2026 (`src/2023`, `src/2025`, `src/2026`) so you can see a complete setup in action. The 2023 solutions were written for an older Zig and no longer build.
 
 ## How puzzles should look
 
@@ -26,7 +26,7 @@ Each puzzle module lives at `src/<year>/dayN.zig` next to its input `dayN.txt`. 
 ### Build flags
 
 - `-Dyear=2025` – choose which `src/<year>` directory to use (defaults to whatever you set in `Config.default_year`).
-- `-Dday=5` – restricts discovery to a single day. The build helper filters both `run` and `test` to that day and forwards `5` to the executable when you don’t provide custom args.
+- `-Dday=5` – restricts discovery to a single day. The build helper filters both `run` and `test` to that day.
 
 ## Expected repository layout
 
@@ -35,7 +35,7 @@ repo/
 ├─ build.zig
 ├─ build.zon
 ├─ src/
-│  ├─ 2025/
+│  ├─ 2026/
 │  │  ├─ day1.zig
 │  │  ├─ day1.txt
 │  │  └─ …
@@ -44,7 +44,7 @@ repo/
 └─ .token        # Advent of Code session token used for input downloads
 ```
 
-`.token` must contain your Advent of Code session cookie. The helper only downloads an input the first time its `dayN.txt` is missing.
+`.token` must contain your Advent of Code session cookie. The helper only downloads an input the first time its `dayN.txt` is missing. `zig build test` runs the examples only and does not need inputs.
 
 ## Getting the library (`zig fetch`)
 
@@ -74,7 +74,7 @@ const aozig = @import("aozig");
 pub fn build(b: *std.Build) !void {
     const dep = b.dependency("aozig", .{});
     try aozig.defaultBuild(b, .{
-        .default_year = 2025,
+        .default_year = 2026,
         .binary_name = "aoc",
         .runtime_dependency = dep,
     });

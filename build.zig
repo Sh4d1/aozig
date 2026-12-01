@@ -1,6 +1,6 @@
 const std = @import("std");
 const aozig = @import("src/aozig/aozig.zig");
-const DEFAULT_YEAR: usize = 2025;
+const DEFAULT_YEAR: usize = 2026;
 
 pub const defaultBuild = aozig.defaultBuild;
 

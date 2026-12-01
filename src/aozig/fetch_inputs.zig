@@ -1,62 +1,67 @@
 const std = @import("std");
+const Io = std.Io;
 
-pub const std_options: std.Options = .{
-    .http_disable_tls = false,
-};
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    var args = try std.process.argsWithAllocator(allocator);
-    defer args.deinit();
-
-    _ = args.next(); // exe name
-    const year_str = args.next() orelse return usageError("missing year argument");
-    const day_str = args.next() orelse return usageError("missing day argument");
-    const output_path = args.next() orelse return usageError("missing output path argument");
-    const token_path = args.next() orelse ".token";
+    if (args.len < 4) return usageError("missing arguments");
+    const year_str = args[1];
+    const day_str = args[2];
+    const output_path = args[3];
+    const token_path = if (args.len > 4) args[4] else ".token";
 
     const year = std.fmt.parseInt(u16, year_str, 10) catch return usageError("invalid year");
     const day = std.fmt.parseInt(u8, day_str, 10) catch return usageError("invalid day");
 
-    const uri_text = try std.fmt.allocPrint(allocator, "https://adventofcode.com/{d}/day/{d}/input", .{ year, day });
-    defer allocator.free(uri_text);
+    const cwd = Io.Dir.cwd();
+
+    // Inputs never change: only download the ones we don't have yet.
+    if (cwd.access(io, output_path, .{})) |_| {
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    const uri_text = try std.fmt.allocPrint(gpa, "https://adventofcode.com/{d}/day/{d}/input", .{ year, day });
+    defer gpa.free(uri_text);
     const uri = try std.Uri.parse(uri_text);
 
-    const token_buf = std.fs.cwd().readFileAlloc(allocator, token_path, 256) catch |err| {
-        std.log.err("Failed to read token file '{s}': {}", .{ token_path, err });
+    const token_buf = cwd.readFileAlloc(io, token_path, gpa, .limited(256)) catch |err| {
+        std.log.err("Failed to read token file '{s}': {t}", .{ token_path, err });
         std.log.err("Create a .token file containing your Advent of Code session cookie in the project root.", .{});
-        std.log.err("Or pass a custom token path as the fourth argument to aozig_fetch_inputs.", .{});
-        return err;
+        std.process.exit(1);
     };
-    defer allocator.free(token_buf);
+    defer gpa.free(token_buf);
     const token = std.mem.trim(u8, token_buf, " \t\r\n");
 
-    var client = std.http.Client{ .allocator = allocator };
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
 
-    const cookie_header = std.http.Header{
-        .name = "cookie",
-        .value = try std.fmt.allocPrint(allocator, "session={s}", .{token}),
-    };
-    defer allocator.free(cookie_header.value);
+    const cookie = try std.fmt.allocPrint(gpa, "session={s}", .{token});
+    defer gpa.free(cookie);
 
-    const file = try std.fs.cwd().createFile(output_path, .{});
-    defer file.close();
-    var writer = file.writer(&.{});
+    var body: Io.Writer.Allocating = .init(gpa);
+    defer body.deinit();
 
     const resp = try client.fetch(.{
         .method = .GET,
-        .extra_headers = &.{cookie_header},
+        .extra_headers = &.{
+            .{ .name = "cookie", .value = cookie },
+            .{ .name = "user-agent", .value = "github.com/Sh4d1/aozig" },
+        },
         .location = .{ .uri = uri },
-        .response_writer = &writer.interface,
+        .response_writer = &body.writer,
     });
     if (resp.status.class() != .success) {
-        std.log.err("failed to download {s}: {}", .{ output_path, resp.status });
-        return error.HTTPError;
+        std.log.err("failed to download day {d} of {d}: {t}", .{ day, year, resp.status });
+        std.process.exit(1);
     }
+
+    // Only write the file once the download succeeded, so a failed fetch is retried.
+    try cwd.writeFile(io, .{ .sub_path = output_path, .data = body.written() });
 }
 
 fn usageError(msg: []const u8) !void {

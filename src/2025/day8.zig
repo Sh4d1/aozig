@@ -89,27 +89,27 @@ pub fn parse(input: []const u8) !T {
 pub fn solve1(input: T) !usize {
     const connections: usize = if (input.len == 20) 10 else 1000;
     var max_dist: isize = std.math.maxInt(isize);
-    var heap = CoupleQueueDesc.init(alloc, {});
+    var heap = CoupleQueueDesc.empty;
 
     for (input, 0..) |c, i| {
         for (input[i + 1 ..], i + 1..) |cc, j| {
             const dist = c.distSquared(cc);
 
             if (heap.count() < connections) {
-                try heap.add(.{ .dist = dist, .p1 = i, .p2 = j });
+                try heap.push(alloc, .{ .dist = dist, .p1 = i, .p2 = j });
                 if (heap.count() == connections) {
                     max_dist = heap.peek().?.dist;
                 }
             } else if (dist < max_dist) {
-                _ = heap.remove();
-                try heap.add(.{ .dist = dist, .p1 = i, .p2 = j });
+                _ = heap.pop();
+                try heap.push(alloc, .{ .dist = dist, .p1 = i, .p2 = j });
                 max_dist = heap.peek().?.dist;
             }
         }
     }
 
     var uf = try UnionFind.init(alloc, input.len);
-    while (heap.removeOrNull()) |couple| {
+    while (heap.pop()) |couple| {
         _ = uf.merge(couple.p1, couple.p2);
     }
 
@@ -135,11 +135,11 @@ pub fn solve1(input: T) !usize {
 }
 
 pub fn solve2(input: T) !usize {
-    var heap = CoupleQueueAsc.init(alloc, {});
+    var heap = CoupleQueueAsc.empty;
     for (input, 0..) |c, i| {
         for (input[i + 1 ..], i + 1..) |cc, j| {
             const dist = c.distSquared(cc);
-            try heap.add(.{ .dist = dist, .p1 = i, .p2 = j });
+            try heap.push(alloc, .{ .dist = dist, .p1 = i, .p2 = j });
         }
     }
     var uf = try UnionFind.init(alloc, input.len);
@@ -147,7 +147,7 @@ pub fn solve2(input: T) !usize {
     var last_couple: Couple = undefined;
     var circuits_count: usize = input.len;
 
-    while (heap.removeOrNull()) |couple| {
+    while (heap.pop()) |couple| {
         if (uf.merge(couple.p1, couple.p2)) {
             circuits_count -= 1;
             last_couple = couple;
