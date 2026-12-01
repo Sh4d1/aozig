@@ -1,70 +1,83 @@
 const std = @import("std");
 const aozig = @import("aozig");
-const Grid = aozig.grid.Grid;
-const Coord = aozig.grid.Coord;
-const Fifo = aozig.fifo.Fifo;
-
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
-pub fn parse(input: []const u8) !Grid(u8) {
-    return aozig.grid.parseByteGrid(alloc, input);
+/// The grid as flat bytes with a one-cell border of '.', so every cell of the
+/// original grid has all 8 neighbors and no bounds checks are needed.
+const Padded = struct {
+    cells: []u8,
+    stride: usize,
+    /// Rolls around each roll (only meaningful where cells[i] == '@')
+    counts: []u8,
+
+    fn neighborOffsets(self: Padded) [8]isize {
+        const s: isize = @intCast(self.stride);
+        return .{ -s - 1, -s, -s + 1, -1, 1, s - 1, s, s + 1 };
+    }
+
+    fn rolls(self: Padded, i: usize) u8 {
+        var count: u8 = 0;
+        for (self.neighborOffsets()) |o| count += @intFromBool(self.cells[offset(i, o)] == '@');
+        return count;
+    }
+};
+
+fn offset(i: usize, o: isize) usize {
+    return @intCast(@as(isize, @intCast(i)) + o);
 }
 
-pub fn solve1(grid: Grid(u8)) usize {
-    var res: usize = 0;
-    var grid_iter = grid.iter();
+pub fn parse(input: []const u8) !Padded {
+    const width = std.mem.indexOfScalar(u8, input, '\n') orelse input.len;
+    const height = (input.len + 1) / (width + 1);
+    const stride = width + 2;
+    const cells = try alloc.alloc(u8, stride * (height + 2));
+    @memset(cells, '.');
+    for (0..height) |y| {
+        @memcpy(cells[(y + 1) * stride + 1 ..][0..width], input[y * (width + 1) ..][0..width]);
+    }
+    var grid: Padded = .{ .cells = cells, .stride = stride, .counts = try alloc.alloc(u8, cells.len) };
+    for (cells, 0..) |c, i| {
+        if (c == '@') grid.counts[i] = grid.rolls(i);
+    }
+    return grid;
+}
 
-    while (grid_iter.next()) |c| {
-        if (c.value != '@') continue;
-        if (grid.countAdjacentCoord(c.coord, '@') < 4) res += 1;
+pub fn solve1(grid: Padded) usize {
+    var res: usize = 0;
+    for (grid.cells, grid.counts) |c, count| {
+        if (c == '@' and count < 4) res += 1;
     }
     return res;
 }
 
-pub fn solve2(input: Grid(u8)) !usize {
-    var grid = input;
-    var neighbor_counts = try grid.newFrom(u8, alloc);
-    defer neighbor_counts.deinit(alloc);
+/// Removing a roll only lowers its neighbors' counts, so the final set doesn't
+/// depend on the order: peel rolls off with a stack, pushing a roll once, when
+/// its count drops below 4.
+pub fn solve2(input: Padded) !usize {
+    const grid: Padded = .{
+        .cells = try alloc.dupe(u8, input.cells),
+        .stride = input.stride,
+        .counts = try alloc.dupe(u8, input.counts),
+    };
+    const counts = grid.counts;
+    var stack: std.ArrayList(u32) = .empty;
 
-    var queue = Fifo(Coord).init(alloc);
-    defer queue.deinit();
-
-    var grid_iter = grid.iter();
-    while (grid_iter.next()) |c| {
-        if (c.value == '@') {
-            const count = grid.countAdjacentCoord(c.coord, '@');
-            neighbor_counts.setCoord(c.coord, count);
-            if (count < 4) {
-                try queue.push(c.coord);
-            }
-        } else {
-            neighbor_counts.setCoord(c.coord, 0);
-        }
+    for (grid.cells, counts, 0..) |c, count, i| {
+        if (c == '@' and count < 4) try stack.append(alloc, @intCast(i));
     }
 
+    const offsets = grid.neighborOffsets();
     var res: usize = 0;
-    while (queue.pop()) |coord| {
-        if (grid.getCoord(coord) != '@') continue;
-        if (neighbor_counts.getCoord(coord) >= 4) continue;
-
+    while (stack.pop()) |i| {
+        grid.cells[i] = '.';
         res += 1;
-        grid.setCoord(coord, '.');
-
-        var neighbors_iter = grid.neighborIter(coord);
-        while (neighbors_iter.next()) |neighbor_coord| {
-            if (grid.getCoord(neighbor_coord) == '@') {
-                const prev = neighbor_counts.getCoord(neighbor_coord);
-                if (prev > 0) {
-                    const new_count = prev - 1;
-                    neighbor_counts.setCoord(neighbor_coord, new_count);
-                    if (new_count <= 3) {
-                        try queue.push(neighbor_coord);
-                    }
-                }
-            }
+        for (offsets) |o| {
+            const n = offset(i, o);
+            if (grid.cells[n] != '@') continue;
+            counts[n] -= 1;
+            if (counts[n] == 3) try stack.append(alloc, @intCast(n));
         }
     }
-
     return res;
 }
 
