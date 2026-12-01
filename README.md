@@ -21,6 +21,8 @@ Each puzzle module lives at `src/<year>/dayN.zig` next to its input `dayN.txt`. 
   - `heap` – estimates the memory required
   - `<number>` – run a single day directly, bypassing `-Dday`.
 
+`zig build submit -Dday=N`: Computes the day's answers on your input and checks them on adventofcode.com. Parts already solved are compared with the accepted answer; the first unsolved part is submitted and AoC's reply is printed. Empty and `0` answers (such as an unfinished `solve2`) are never sent. Exits with an error when an answer is wrong.
+
 `zig build test`: Runs unit tests for every selected day module. Each `dayN.zig` can contain `test "name" { … }` blocks as usual.
 
 ### Build flags

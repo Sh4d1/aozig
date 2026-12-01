@@ -135,7 +135,7 @@ pub const Context = struct {
         fetch_exe: *std.Build.Step.Compile,
         dependents: []const *std.Build.Step,
     ) void {
-        const token_path = ctx.b.fmt("{s}/.token", .{ctx.root_abs});
+        const token_path = ctx.tokenPath();
         for (ctx.day_sources.items) |source| {
             const fetch_cmd = ctx.b.addRunArtifact(fetch_exe);
             fetch_cmd.has_side_effects = true;
@@ -147,6 +147,11 @@ pub const Context = struct {
             });
             for (dependents) |step| step.dependOn(&fetch_cmd.step);
         }
+    }
+
+    /// The session cookie file, next to build.zig
+    pub fn tokenPath(ctx: *Context) []const u8 {
+        return ctx.b.fmt("{s}/.token", .{ctx.root_abs});
     }
 
     /// Generate days_generated.zig and wire up all day modules
@@ -236,6 +241,19 @@ pub const Context = struct {
     }
 };
 
+/// A helper executable from aozig's sources, built for the host
+fn hostTool(b: *std.Build, config: Config, name: []const u8, sub_path: []const u8) *std.Build.Step.Compile {
+    const source = if (config.runtime_dependency) |dep| dep.path(sub_path) else b.path(sub_path);
+    return b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+}
+
 /// Absolute path of the build root, for paths baked into the executable
 fn rootAbs(b: *std.Build) ![]const u8 {
     const io = b.graph.io;
@@ -298,18 +316,8 @@ pub fn defaultBuild(b: *std.Build, config: Config) !void {
         if (config.runtime_dependency) |dep| break :blk dep.module("aozig");
         break :blk b.createModule(.{ .root_source_file = b.path("src/aozig/aozig.zig") });
     };
-    const fetch_source = blk: {
-        if (config.runtime_dependency) |dep| break :blk dep.path("src/aozig/fetch_inputs.zig");
-        break :blk b.path("src/aozig/fetch_inputs.zig");
-    };
-    const fetch_inputs_exe = b.addExecutable(.{
-        .name = "aozig_fetch_inputs",
-        .root_module = b.createModule(.{
-            .root_source_file = fetch_source,
-            .target = b.graph.host,
-            .optimize = .Debug,
-        }),
-    });
+    const fetch_inputs_exe = hostTool(b, config, "aozig_fetch_inputs", "src/aozig/fetch_inputs.zig");
+    const submit_exe = hostTool(b, config, "aozig_submit", "src/aozig/submit.zig");
 
     const root_module = b.createModule(.{
         .root_source_file = ctx.generatedMain(),
@@ -325,11 +333,13 @@ pub fn defaultBuild(b: *std.Build, config: Config) !void {
 
     const run_step = b.step("run", "Run");
     const test_step = b.step("test", "Test");
+    const submit_step = b.step("submit", "Submit the answers of -Dday=N, or check them against the accepted ones");
     const install_step = b.getInstallStep();
 
     if (!ctx.hasDays()) {
         ctx.addMissingYearFail(run_step);
         ctx.addMissingYearFail(test_step);
+        ctx.addMissingYearFail(submit_step);
         ctx.addMissingYearFail(install_step);
         return;
     }
@@ -337,8 +347,29 @@ pub fn defaultBuild(b: *std.Build, config: Config) !void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addPassthruArgs();
 
+    var fetch_dependents: std.ArrayList(*std.Build.Step) = .empty;
+    try fetch_dependents.appendSlice(b.allocator, &.{ install_step, &run_cmd.step });
+
+    if (ctx.day) |day| {
+        const source = ctx.day_sources.items[0];
+        const answers_cmd = b.addRunArtifact(exe);
+        answers_cmd.addArgs(&.{ "answers", b.fmt("{d}", .{day}) });
+        answers_cmd.addFileInput(.{ .cwd_relative = source.input_abs });
+        const answers = answers_cmd.captureStdOut(.{ .basename = "answers.txt" });
+        try fetch_dependents.append(b.allocator, &answers_cmd.step);
+
+        const submit_cmd = b.addRunArtifact(submit_exe);
+        submit_cmd.has_side_effects = true;
+        submit_cmd.addArgs(&.{ b.fmt("{d}", .{ctx.year}), b.fmt("{d}", .{day}) });
+        submit_cmd.addFileArg(answers);
+        submit_cmd.addArg(ctx.tokenPath());
+        submit_step.dependOn(&submit_cmd.step);
+    } else {
+        submit_step.dependOn(&b.addFail("zig build submit needs a day: -Dday=N").step);
+    }
+
     b.installArtifact(exe);
-    ctx.ensureInputs(fetch_inputs_exe, &.{ install_step, &run_cmd.step });
+    ctx.ensureInputs(fetch_inputs_exe, fetch_dependents.items);
     _ = try ctx.installDayModules(root_module, runtime_module, "days_generated");
 
     run_step.dependOn(&run_cmd.step);

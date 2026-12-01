@@ -26,6 +26,10 @@ pub fn run(init: std.process.Init, comptime days: anytype) !void {
         if (std.mem.eql(u8, args[1], "heap")) {
             return heap(io, days);
         }
+        if (std.mem.eql(u8, args[1], "answers")) {
+            if (args.len < 3) return error.MissingDay;
+            return answers(io, days, try std.fmt.parseInt(usize, args[2], 10));
+        }
         day = try std.fmt.parseInt(usize, args[1], 10);
     }
 
@@ -53,6 +57,55 @@ pub fn run(init: std.process.Init, comptime days: anytype) !void {
 
     if (args.len == 1) {
         std.debug.print("Finished {any} days in {d:.5}ms\n", .{ days.len, @as(f64, @floatFromInt(total)) / 1000000.0 });
+    }
+}
+
+/// Prints a day's two answers to stdout, one per line, for the submit step.
+pub fn answers(io: Io, comptime days: anytype, day: usize) !void {
+    inline for (days) |info| {
+        if (info.day == day) {
+            const data = try readInput(io, info.input_path);
+            defer std.heap.page_allocator.free(data);
+
+            const buffer = try std.heap.page_allocator.alloc(u8, default_heap_size);
+            defer std.heap.page_allocator.free(buffer);
+            var fba = std.heap.FixedBufferAllocator.init(buffer);
+            const module = info.module;
+            if (@hasDecl(module, "alloc")) module.alloc = fba.allocator();
+
+            var out_buf: [256]u8 = undefined;
+            var out: Io.File.Writer = .init(.stdout(), io, &out_buf);
+            const w = &out.interface;
+
+            const input = try module.parse(data);
+            try writeAnswer(w, module.solve1(input));
+            if (@hasDecl(module, "parse2")) {
+                try writeAnswer(w, module.solve2(try module.parse2(data)));
+            } else {
+                try writeAnswer(w, module.solve2(input));
+            }
+            return w.flush();
+        }
+    }
+    return error.DayNotFound;
+}
+
+fn writeAnswer(w: *Io.Writer, value: anytype) !void {
+    switch (@typeInfo(@TypeOf(value))) {
+        .error_union => return writeAnswer(w, try value),
+        .pointer => |p| {
+            const is_string = switch (p.size) {
+                .slice => p.child == u8,
+                .one => switch (@typeInfo(p.child)) {
+                    .array => |arr| arr.child == u8,
+                    else => false,
+                },
+                else => false,
+            };
+            if (is_string) return w.print("{s}\n", .{value});
+            return w.print("{any}\n", .{value});
+        },
+        else => return w.print("{any}\n", .{value}),
     }
 }
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const aoc_http = @import("aoc_http.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -25,43 +26,21 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     }
 
-    const uri_text = try std.fmt.allocPrint(gpa, "https://adventofcode.com/{d}/day/{d}/input", .{ year, day });
-    defer gpa.free(uri_text);
-    const uri = try std.Uri.parse(uri_text);
+    const token = try aoc_http.readToken(io, gpa, token_path);
+    defer gpa.free(token);
 
-    const token_buf = cwd.readFileAlloc(io, token_path, gpa, .limited(256)) catch |err| {
-        std.log.err("Failed to read token file '{s}': {t}", .{ token_path, err });
-        std.log.err("Create a .token file containing your Advent of Code session cookie in the project root.", .{});
-        std.process.exit(1);
-    };
-    defer gpa.free(token_buf);
-    const token = std.mem.trim(u8, token_buf, " \t\r\n");
+    const url = try std.fmt.allocPrint(gpa, "https://adventofcode.com/{d}/day/{d}/input", .{ year, day });
+    defer gpa.free(url);
 
-    var client: std.http.Client = .{ .allocator = gpa, .io = io };
-    defer client.deinit();
-
-    const cookie = try std.fmt.allocPrint(gpa, "session={s}", .{token});
-    defer gpa.free(cookie);
-
-    var body: Io.Writer.Allocating = .init(gpa);
-    defer body.deinit();
-
-    const resp = try client.fetch(.{
-        .method = .GET,
-        .extra_headers = &.{
-            .{ .name = "cookie", .value = cookie },
-            .{ .name = "user-agent", .value = "github.com/Sh4d1/aozig" },
-        },
-        .location = .{ .uri = uri },
-        .response_writer = &body.writer,
-    });
+    const resp = try aoc_http.request(io, gpa, token, url, null);
+    defer gpa.free(resp.body);
     if (resp.status.class() != .success) {
         std.log.err("failed to download day {d} of {d}: {t}", .{ day, year, resp.status });
         std.process.exit(1);
     }
 
     // Only write the file once the download succeeded, so a failed fetch is retried.
-    try cwd.writeFile(io, .{ .sub_path = output_path, .data = body.written() });
+    try cwd.writeFile(io, .{ .sub_path = output_path, .data = resp.body });
 }
 
 fn usageError(msg: []const u8) !void {
