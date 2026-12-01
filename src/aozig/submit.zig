@@ -97,9 +97,12 @@ fn articleText(arena: std.mem.Allocator, html: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var in_tag = false;
     var space = false;
-    for (inner) |c| {
+    for (inner, 0..) |c, i| {
         if (c == '<') {
             in_tag = true;
+            // Keep paragraphs apart.
+            const tag = inner[i + 1 ..];
+            if (std.mem.startsWith(u8, tag, "p>") or std.mem.startsWith(u8, tag, "/p>")) space = out.items.len > 0;
         } else if (c == '>') {
             in_tag = false;
         } else if (!in_tag) {
@@ -113,4 +116,14 @@ fn articleText(arena: std.mem.Allocator, html: []const u8) ![]const u8 {
         }
     }
     return out.items;
+}
+
+test articleText {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const html = "<main>\n<article><p>That's the <em>right</em> answer!</p><p>You have\n completed Day 1!</p></article></main>";
+    try std.testing.expectEqualStrings(
+        "That's the right answer! You have completed Day 1!",
+        try articleText(arena.allocator(), html),
+    );
 }
