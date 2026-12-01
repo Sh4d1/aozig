@@ -1,37 +1,39 @@
 const std = @import("std");
 const aozig = @import("aozig");
 
-pub var alloc: std.mem.Allocator = std.heap.page_allocator;
-
-const T = []const u64;
+/// IDs are three-digit numbers: count them straight into a table indexed by ID.
+const max_id = 1000;
+const T = [max_id]u32;
 
 pub fn parse(input: []const u8) !T {
-    var ids: std.ArrayList(u64) = .empty;
-    var it = std.mem.tokenizeAny(u8, input, " \r\n");
-    while (it.next()) |line| {
-        try ids.append(alloc, try std.fmt.parseInt(u64, line, 10));
+    var counts: T = @splat(0);
+    var id: usize = 0;
+    var in_number = false;
+    for (input) |c| {
+        if (c >= '0' and c <= '9') {
+            id = id * 10 + (c - '0');
+            if (id >= max_id) return error.IdTooLarge;
+            in_number = true;
+        } else if (in_number) {
+            counts[id] += 1;
+            id = 0;
+            in_number = false;
+        }
     }
-    return ids.toOwnedSlice(alloc);
+    if (in_number) counts[id] += 1;
+    return counts;
 }
-
-const IdCount = struct { id: u64, count: usize };
 
 const Rank = enum { most, least };
 
-/// The `n` most (or least) common IDs, in that order
-fn rank(comptime n: usize, comptime order: Rank, ids: T) ![n]IdCount {
-    var counts: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-    defer counts.deinit(alloc);
-    for (ids) |id| {
-        const entry = try counts.getOrPutValue(alloc, id, 0);
-        entry.value_ptr.* += 1;
-    }
-
-    const empty: usize = if (order == .most) 0 else std.math.maxInt(usize);
-    var top: [n]IdCount = @splat(.{ .id = 0, .count = empty });
-    var it = counts.iterator();
-    while (it.next()) |entry| {
-        var candidate: IdCount = .{ .id = entry.key_ptr.*, .count = entry.value_ptr.* };
+/// Product of the 3 most (or least) common IDs
+fn rankProduct(comptime order: Rank, counts: *const T) u64 {
+    const IdCount = struct { id: u32, count: u32 };
+    const empty: u32 = if (order == .most) 0 else std.math.maxInt(u32);
+    var top: [3]IdCount = @splat(.{ .id = 0, .count = empty });
+    for (counts, 0..) |count, id| {
+        if (count == 0) continue;
+        var candidate: IdCount = .{ .id = @intCast(id), .count = count };
         // Insert into the sorted top list, pushing lower-ranked counts down.
         for (&top) |*slot| {
             const better = switch (order) {
@@ -41,21 +43,17 @@ fn rank(comptime n: usize, comptime order: Rank, ids: T) ![n]IdCount {
             if (better) std.mem.swap(IdCount, slot, &candidate);
         }
     }
-    return top;
+    var product: u64 = 1;
+    for (top) |t| product *= t.id;
+    return product;
 }
 
-fn product(top: []const IdCount) u64 {
-    var p: u64 = 1;
-    for (top) |t| p *= t.id;
-    return p;
+pub fn solve1(counts: T) !u64 {
+    return rankProduct(.most, &counts);
 }
 
-pub fn solve1(input: T) !u64 {
-    return product(&try rank(3, .most, input));
-}
-
-pub fn solve2(input: T) !u64 {
-    return product(&try rank(3, .least, input));
+pub fn solve2(counts: T) !u64 {
+    return rankProduct(.least, &counts);
 }
 
 test "example" {
@@ -82,9 +80,7 @@ test "example" {
         \\43
         \\76
     ;
-    alloc = std.testing.allocator;
     const parsed = try parse(input);
-    defer alloc.free(parsed);
     try std.testing.expectEqual(@as(u64, 186276), try solve1(parsed));
     try std.testing.expectEqual(@as(u64, 193050), try solve2(parsed));
 }
