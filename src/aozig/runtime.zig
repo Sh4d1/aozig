@@ -50,7 +50,7 @@ pub fn run(init: std.process.Init, comptime days: anytype) !void {
             if (day) |_| {
                 _ = try runDay(io, fba.allocator(), info.module, info.day, input_data, true);
             } else {
-                total += try runDay(io, fba.allocator(), info.module, info.day, input_data, true);
+                total += (try runDay(io, fba.allocator(), info.module, info.day, input_data, true)).total();
             }
         }
     }
@@ -109,7 +109,18 @@ fn writeAnswer(w: *Io.Writer, value: anytype) !void {
     }
 }
 
-fn runDay(io: Io, alloc: A, comptime module: type, comptime day: usize, data: []const u8, comptime print: bool) !i128 {
+/// Nanoseconds spent in each stage of a day (`parse` includes `parse2`)
+const Timings = struct {
+    parse: i128 = 0,
+    p1: i128 = 0,
+    p2: i128 = 0,
+
+    fn total(t: Timings) i128 {
+        return t.parse + t.p1 + t.p2;
+    }
+};
+
+fn runDay(io: Io, alloc: A, comptime module: type, comptime day: usize, data: []const u8, comptime print: bool) !Timings {
     if (@hasDecl(module, "alloc")) {
         module.alloc = alloc;
     }
@@ -123,6 +134,8 @@ fn runDay(io: Io, alloc: A, comptime module: type, comptime day: usize, data: []
 
     const startp1 = now(io);
     const s1 = module.solve1(input);
+    // Without a use of the answers, release builds may skip computing them.
+    std.mem.doNotOptimizeAway(s1);
     const p1 = elapsed(io, startp1);
     if (print) std.debug.print(" p1:{d:.5}ms", .{@as(f64, @floatFromInt(p1)) / 1000000.0});
 
@@ -133,117 +146,117 @@ fn runDay(io: Io, alloc: A, comptime module: type, comptime day: usize, data: []
         if (print) std.debug.print(" parsing2:{d:.5}ms", .{@as(f64, @floatFromInt(parse2)) / 1000000.0});
         const startp2 = now(io);
         const s2 = module.solve2(input2);
+        std.mem.doNotOptimizeAway(s2);
         const p2 = elapsed(io, startp2);
         if (print) std.debug.print(" p2:{d:.5}ms\n", .{@as(f64, @floatFromInt(p2)) / 1000000.0});
         if (print) std.debug.print("day{any}: p1: {any} p2: {any}\n", .{ day, s1, s2 });
-        return parse + p1 + parse2 + p2;
+        return .{ .parse = parse + parse2, .p1 = p1, .p2 = p2 };
     } else {
         const startp2 = now(io);
         const s2 = module.solve2(input);
+        std.mem.doNotOptimizeAway(s2);
         const p2 = elapsed(io, startp2);
         if (print) std.debug.print(" p2:{d:.5}ms\n", .{@as(f64, @floatFromInt(p2)) / 1000000.0});
         if (print) std.debug.print("day{any}: p1: {any} p2: {any}\n", .{ day, s1, s2 });
-        return parse + p1 + p2;
+        return .{ .parse = parse, .p1 = p1, .p2 = p2 };
     }
 }
 
-/// Statistical benchmark results for a single day
-const DayBench = struct {
+/// Summary of a series of timings, in nanoseconds
+const Stats = struct {
     min: i128,
     max: i128,
     mean: i128,
     median: i128,
     stddev: i128,
+
+    /// Sorts `samples` in place.
+    fn of(samples: []i128) Stats {
+        std.mem.sort(i128, samples, {}, std.sort.asc(i128));
+        var sum: i128 = 0;
+        for (samples) |t| sum += t;
+        const mean = @divFloor(sum, @as(i128, @intCast(samples.len)));
+        var variance: i128 = 0;
+        for (samples) |t| variance += (t - mean) * (t - mean);
+        variance = @divFloor(variance, @as(i128, @intCast(@max(samples.len - 1, 1))));
+        return .{
+            .min = samples[0],
+            .max = samples[samples.len - 1],
+            .mean = mean,
+            .median = samples[samples.len / 2],
+            .stddev = @intFromFloat(@sqrt(@as(f64, @floatFromInt(variance)))),
+        };
+    }
 };
+
+/// Statistical benchmark results for a single day
+const DayBench = struct {
+    total: Stats,
+    parse: i128,
+    p1: i128,
+    p2: i128,
+};
+
+fn ms(ns: i128) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1000000.0;
+}
+
+const separator = "├────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤\n";
 
 /// Runs statistical benchmarks on all day solutions.
 pub fn bench(io: Io, comptime days: anytype, alloc: A, n: usize) !void {
-    var res = std.mem.zeroes([days.len]DayBench);
-    var totals_list: std.array_list.Aligned(i128, null) = .empty;
-    defer totals_list.deinit(alloc);
-    for (1..n) |_| {
-        try totals_list.append(alloc, 0);
-    }
-    var totals = try totals_list.toOwnedSlice(alloc);
+    if (n == 0) return error.NoRuns;
+    var res: [days.len]DayBench = undefined;
+    const totals = try alloc.alloc(i128, n);
+    defer alloc.free(totals);
+    @memset(totals, 0);
+
+    const samples = try alloc.alloc(i128, 4 * n);
+    defer alloc.free(samples);
+    const day_totals = samples[0..n];
+    const parses = samples[n .. 2 * n];
+    const p1s = samples[2 * n .. 3 * n];
+    const p2s = samples[3 * n .. 4 * n];
 
     inline for (days, 0..) |info, idx| {
-        var runs_list: std.array_list.Aligned(i128, null) = .empty;
-        defer runs_list.deinit(alloc);
-
         const input_data = try readInput(io, info.input_path);
         defer std.heap.page_allocator.free(input_data);
 
-        for (0..n - 1) |j| {
+        for (0..n) |j| {
             var arena = std.heap.ArenaAllocator.init(alloc);
             const t = try runDay(io, arena.allocator(), info.module, info.day, input_data, false);
             arena.deinit();
-            try runs_list.append(alloc, t);
-            totals[j] += t;
+            day_totals[j] = t.total();
+            parses[j] = t.parse;
+            p1s[j] = t.p1;
+            p2s[j] = t.p2;
+            totals[j] += t.total();
         }
-        const runs = try runs_list.toOwnedSlice(alloc);
-        std.sort.insertion(i128, runs, {}, std.sort.asc(i128));
-
-        var b = DayBench{
-            .min = 0,
-            .max = 0,
-            .median = runs[runs.len / 2],
-            .mean = 0,
-            .stddev = 0,
+        res[idx] = .{
+            .total = Stats.of(day_totals),
+            .parse = Stats.of(parses).median,
+            .p1 = Stats.of(p1s).median,
+            .p2 = Stats.of(p2s).median,
         };
-        for (runs) |rr| {
-            const r: i128 = rr;
-            if (b.min == 0 or r < b.min) b.min = r;
-            if (r > b.max) b.max = r;
-            b.mean += r;
-        }
-        b.mean = @divFloor(b.mean, runs.len);
-
-        for (runs) |rr| b.stddev += (rr - b.mean) * (rr - b.mean);
-        b.stddev = @divFloor(b.stddev, n - 1);
-        b.stddev = @as(i128, @intFromFloat(std.math.floor(std.math.sqrt(@as(f64, @floatFromInt(b.stddev))))));
-        res[idx] = b;
     }
 
-    std.debug.print("Ran with {} runs\n", .{n});
-    std.debug.print("┌────────┬────────────┬────────────┬────────────┬────────────┬────────────┐\n", .{});
-    std.debug.print("│  Days  │    Min     │    Max     │    Mean    │   Median   │   Stddev   │\n", .{});
-    std.debug.print("├────────┼────────────┼────────────┼────────────┼────────────┼────────────┤\n", .{});
+    std.debug.print("Ran with {} runs (ms; parse, p1 and p2 are medians)\n", .{n});
+    std.debug.print("┌────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐\n", .{});
+    std.debug.print("│  Days  │   Min    │   Max    │   Mean   │  Median  │  Stddev  │  Parse   │    P1    │    P2    │\n", .{});
+    std.debug.print(separator, .{});
     inline for (days, 0..) |info, idx| {
         const b = res[idx];
-        std.debug.print("│{d: ^8}│{d: >8.2}ms  │{d: >8.2}ms  │{d: >8.2}ms  │{d: >8.2}ms  │{d: >8.2}ms  │\n", .{
-            info.day,
-            @as(f64, @floatFromInt(b.min)) / 1000000.0,
-            @as(f64, @floatFromInt(b.max)) / 1000000.0,
-            @as(f64, @floatFromInt(b.mean)) / 1000000.0,
-            @as(f64, @floatFromInt(b.median)) / 1000000.0,
-            @as(f64, @floatFromInt(b.stddev)) / 1000000.0,
+        std.debug.print("│{d: ^8}│{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │\n", .{
+            info.day,           ms(b.total.min), ms(b.total.max), ms(b.total.mean), ms(b.total.median),
+            ms(b.total.stddev), ms(b.parse),     ms(b.p1),        ms(b.p2),
         });
-        std.debug.print("├────────┼────────────┼────────────┼────────────┼────────────┼────────────┤\n", .{});
+        std.debug.print(separator, .{});
     }
-    std.sort.insertion(i128, totals, {}, std.sort.asc(i128));
-    var max: i128 = 0;
-    var min: i128 = 0;
-    const median: i128 = totals[totals.len / 2];
-    var mean: i128 = 0;
-    var stddev: i128 = 0;
-    for (totals) |t| {
-        if (min == 0 or t < min) min = t;
-        if (t > max) max = t;
-        mean += t;
-    }
-    mean = @divFloor(mean, totals.len);
-    for (totals) |t| stddev += (t - mean) * (t - mean);
-    stddev = @divFloor(stddev, totals.len - 1);
-    stddev = @as(i128, @intFromFloat(std.math.floor(std.math.sqrt(@as(f64, @floatFromInt(stddev))))));
-
-    std.debug.print("│  Total │{d: >8.2}ms  │{d: >8.2}ms  │{d: >8.2}ms  │{d: >8.2}ms  │{d: >8.2}ms  │\n", .{
-        @as(f64, @floatFromInt(min)) / 1000000.0,
-        @as(f64, @floatFromInt(max)) / 1000000.0,
-        @as(f64, @floatFromInt(mean)) / 1000000.0,
-        @as(f64, @floatFromInt(median)) / 1000000.0,
-        @as(f64, @floatFromInt(stddev)) / 1000000.0,
+    const t = Stats.of(totals);
+    std.debug.print("│  Total │{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │{d: >9.3} │          │          │          │\n", .{
+        ms(t.min), ms(t.max), ms(t.mean), ms(t.median), ms(t.stddev),
     });
-    std.debug.print("└────────┴────────────┴────────────┴────────────┴────────────┴────────────┘\n", .{});
+    std.debug.print("└────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘\n", .{});
 }
 
 /// Analyzes minimum heap requirements for each day solution.

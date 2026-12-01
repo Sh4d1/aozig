@@ -124,6 +124,7 @@ The benchmark output shows:
 - **Mean**: Average time across all runs
 - **Median**: Middle value (more robust against outliers)
 - **Stddev**: Consistency of your solution (lower is better)
+- **Parse / P1 / P2**: Median time of each stage (`parse2`, if any, counts as parse)
 
 ### Template Generator
 
