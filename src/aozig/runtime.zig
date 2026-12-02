@@ -1,4 +1,5 @@
 const std = @import("std");
+const pool = @import("pool.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 
@@ -206,6 +207,7 @@ const separator = "├────────┼──────────�
 /// Runs statistical benchmarks on all day solutions.
 pub fn bench(io: Io, comptime days: anytype, alloc: A, n: usize) !void {
     if (n == 0) return error.NoRuns;
+    pool.pinMain();
     var res: [days.len]DayBench = undefined;
     const totals = try alloc.alloc(i128, n);
     defer alloc.free(totals);

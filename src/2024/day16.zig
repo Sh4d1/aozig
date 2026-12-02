@@ -1,4 +1,5 @@
 const std = @import("std");
+const aozig = @import("aozig");
 
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
@@ -129,73 +130,103 @@ pub fn parse(input: []const u8) !T {
     }
 
     const edges = try alloc.alloc([4]PackedEdge, num_nodes);
-    const invalid_edge = PackedEdge{ .to = INVALID_NODE, .in_dir = 0, .interior = 0, .cost = 0 };
-    for (edges) |*e| e.* = .{ invalid_edge, invalid_edge, invalid_edge, invalid_edge };
 
-    for (0..num_nodes) |u| {
-        const start_p: isize = @intCast(node_pos_list[u]);
-        for (0..4) |d0| {
-            if (edges[u][d0].to != INVALID_NODE) continue;
-            const np: usize = @intCast(start_p + offs[d0]);
-            if (grid_ptr[np] == '#') {
-                edges[u][d0].to = DEAD_END;
-                continue;
-            }
+    const ParseCtx = struct {
+        grid_ptr: [*]const u8,
+        node_id: []const u16,
+        node_pos_list: []const u32,
+        edges: [][4]PackedEdge,
+        offs: [4]isize,
+        n_cells: usize,
+        num_nodes: usize,
 
-            var cur: usize = np;
-            var dir: usize = d0;
-            var cost: u32 = 1;
-            var interior: u16 = 0;
+        fn work(ctx: @This(), tid: usize, nw: usize) void {
+            const pair_total = (ctx.num_nodes + 1) / 2;
+            const p_start = (pair_total * tid) / nw;
+            const p_end = (pair_total * (tid + 1)) / nw;
+            const u_start = @min(ctx.num_nodes, p_start * 2);
+            const u_end = @min(ctx.num_nodes, p_end * 2);
 
-            while (node_id[cur] == INVALID_NODE) {
-                const ci: isize = @intCast(cur);
-                const f_pos: usize = @intCast(ci + offs[dir]);
-                if (grid_ptr[f_pos] != '#') {
-                    cur = f_pos;
-                    cost += 1;
-                    interior += 1;
-                    continue;
+            const gp = ctx.grid_ptr;
+            const nid = ctx.node_id.ptr;
+            const pos_list = ctx.node_pos_list.ptr;
+            const ed = ctx.edges.ptr;
+            const offs_arr = ctx.offs;
+            const nc = ctx.n_cells;
+
+            for (u_start..u_end) |u| {
+                const start_p: isize = @intCast(pos_list[u]);
+                for (0..4) |d0| {
+                    const np: usize = @intCast(start_p + offs_arr[d0]);
+                    if (gp[np] == '#') {
+                        ed[u][d0].to = DEAD_END;
+                        continue;
+                    }
+
+                    var cur: usize = np;
+                    var dir: usize = d0;
+                    var cost: u32 = 1;
+                    var interior: u16 = 0;
+
+                    while (nid[cur] == INVALID_NODE) {
+                        const ci: isize = @intCast(cur);
+                        const f_pos: usize = @intCast(ci + offs_arr[dir]);
+                        if (gp[f_pos] != '#') {
+                            cur = f_pos;
+                            cost += 1;
+                            interior += 1;
+                            continue;
+                        }
+                        const cw = (dir + 1) & 3;
+                        const cw_pos: usize = @intCast(ci + offs_arr[cw]);
+                        if (gp[cw_pos] != '#') {
+                            cur = cw_pos;
+                            dir = cw;
+                            cost += 1001;
+                            interior += 1;
+                            continue;
+                        }
+                        const ccw = (dir + 3) & 3;
+                        const ccw_pos: usize = @intCast(ci + offs_arr[ccw]);
+                        if (gp[ccw_pos] != '#') {
+                            cur = ccw_pos;
+                            dir = ccw;
+                            cost += 1001;
+                            interior += 1;
+                            continue;
+                        }
+                        cur = nc;
+                        break;
+                    }
+
+                    if (cur < nc) {
+                        ed[u][d0] = .{
+                            .to = nid[cur],
+                            .in_dir = @intCast(dir),
+                            .interior = interior,
+                            .cost = @intCast(cost),
+                        };
+                    } else {
+                        ed[u][d0].to = DEAD_END;
+                    }
                 }
-                const cw = (dir + 1) & 3;
-                const cw_pos: usize = @intCast(ci + offs[cw]);
-                if (grid_ptr[cw_pos] != '#') {
-                    cur = cw_pos;
-                    dir = cw;
-                    cost += 1001;
-                    interior += 1;
-                    continue;
-                }
-                const ccw = (dir + 3) & 3;
-                const ccw_pos: usize = @intCast(ci + offs[ccw]);
-                if (grid_ptr[ccw_pos] != '#') {
-                    cur = ccw_pos;
-                    dir = ccw;
-                    cost += 1001;
-                    interior += 1;
-                    continue;
-                }
-                cur = n_cells;
-                break;
-            }
-
-            if (cur < n_cells) {
-                const v = node_id[cur];
-                edges[u][d0] = .{
-                    .to = v,
-                    .in_dir = @intCast(dir),
-                    .interior = interior,
-                    .cost = @intCast(cost),
-                };
-                edges[v][dir ^ 2] = .{
-                    .to = @intCast(u),
-                    .in_dir = @intCast(d0 ^ 2),
-                    .interior = interior,
-                    .cost = @intCast(cost),
-                };
-            } else {
-                edges[u][d0].to = DEAD_END;
             }
         }
+    };
+
+    const ctx = ParseCtx{
+        .grid_ptr = grid_ptr,
+        .node_id = node_id,
+        .node_pos_list = node_pos_list[0..num_nodes],
+        .edges = edges,
+        .offs = offs,
+        .n_cells = n_cells,
+        .num_nodes = num_nodes,
+    };
+    if (num_nodes >= 64) {
+        aozig.pool.runLimited(6, ctx, ParseCtx.work);
+    } else {
+        ParseCtx.work(ctx, 0, 1);
     }
 
     return .{
@@ -206,57 +237,68 @@ pub fn parse(input: []const u8) !T {
     };
 }
 
-const HeapItem = packed struct(u64) {
+const QNode = struct {
     dist: u32,
-    state: u32,
+    state: u16,
+    next: u16,
 };
 
 fn runDijkstra(g: T, dist: []u32) u32 {
     @memset(dist, INF);
 
-    var heap: [2048]HeapItem = undefined;
-    var heap_len: usize = 0;
+    const NULL_IDX: u16 = 0xFFFF;
+    var nodes: [4096]QNode = undefined;
+    var num_q: u16 = 0;
 
-    const Heap = struct {
-        inline fn push(h: *[2048]HeapItem, len: *usize, d: u32, st: u32) void {
-            var idx = len.*;
-            len.* = idx + 1;
-            const item = HeapItem{ .dist = d, .state = st };
-            while (idx > 0) {
-                const p = (idx - 1) >> 2;
-                if (h[p].dist <= d) break;
-                h[idx] = h[p];
-                idx = p;
-            }
-            h[idx] = item;
+    var coarse_head: [256]u16 = @splat(NULL_IDX);
+    var coarse_cnt: usize = 0;
+    var fine_head: [1024]u16 = @splat(NULL_IDX);
+    var fine_mask: [16]u64 = @splat(0);
+    var fine_top: u16 = 0;
+    var cur_coarse: u32 = 0;
+
+    const BQ = struct {
+        inline fn pushFine(
+            fh: *[1024]u16,
+            fm: *[16]u64,
+            ft: *u16,
+            nd_arr: *[4096]QNode,
+            idx: u16,
+            d: u32,
+        ) void {
+            const sub: usize = d & 1023;
+            nd_arr[idx].next = fh[sub];
+            fh[sub] = idx;
+            const w = sub >> 6;
+            fm[w] |= (@as(u64, 1) << @intCast(sub & 63));
+            ft.* |= (@as(u16, 1) << @intCast(w));
         }
 
-        inline fn pop(h: *[2048]HeapItem, len: *usize) HeapItem {
-            const top = h[0];
-            const n = len.* - 1;
-            len.* = n;
-            if (n > 0) {
-                const last = h[n];
-                var idx: usize = 0;
-                while (true) {
-                    const c0 = (idx << 2) + 1;
-                    if (c0 >= n) break;
-                    var best_c = c0;
-                    var best_d = h[c0].dist;
-                    inline for (1..4) |k| {
-                        const ck = c0 + k;
-                        if (ck < n and h[ck].dist < best_d) {
-                            best_d = h[ck].dist;
-                            best_c = ck;
-                        }
-                    }
-                    if (last.dist <= best_d) break;
-                    h[idx] = h[best_c];
-                    idx = best_c;
-                }
-                h[idx] = last;
+        inline fn push(
+            ch: *[256]u16,
+            cc: *usize,
+            fh: *[1024]u16,
+            fm: *[16]u64,
+            ft: *u16,
+            nd_arr: *[4096]QNode,
+            nq: *u16,
+            cur_c: u32,
+            d: u32,
+            st: u32,
+        ) void {
+            const idx = nq.*;
+            nq.* = idx + 1;
+            nd_arr[idx].dist = d;
+            nd_arr[idx].state = @intCast(st);
+            const c = d >> 10;
+            if (c == cur_c) {
+                pushFine(fh, fm, ft, nd_arr, idx, d);
+            } else {
+                const cb: usize = c & 255;
+                nd_arr[idx].next = ch[cb];
+                ch[cb] = idx;
+                cc.* += 1;
             }
-            return top;
         }
     };
 
@@ -278,17 +320,47 @@ fn runDijkstra(g: T, dist: []u32) u32 {
             const ns: u32 = (@as(u32, e.to) << 2) | e.in_dir;
             if (nd < dist[ns]) {
                 dist[ns] = nd;
-                Heap.push(&heap, &heap_len, nd, ns);
+                BQ.push(&coarse_head, &coarse_cnt, &fine_head, &fine_mask, &fine_top, &nodes, &num_q, cur_coarse, nd, ns);
             }
         }
     }
 
     var best: u32 = INF;
-    while (heap_len > 0) {
-        const cur = Heap.pop(&heap, &heap_len);
-        const d = cur.dist;
+    while (fine_top != 0 or coarse_cnt != 0) {
+        if (fine_top == 0) {
+            while (true) {
+                cur_coarse += 1;
+                const cb: usize = cur_coarse & 255;
+                var idx = coarse_head[cb];
+                if (idx != NULL_IDX) {
+                    coarse_head[cb] = NULL_IDX;
+                    while (idx != NULL_IDX) {
+                        const nxt = nodes[idx].next;
+                        BQ.pushFine(&fine_head, &fine_mask, &fine_top, &nodes, idx, nodes[idx].dist);
+                        coarse_cnt -= 1;
+                        idx = nxt;
+                    }
+                    break;
+                }
+            }
+        }
+
+        const w: usize = @ctz(fine_top);
+        const b: usize = @ctz(fine_mask[w]);
+        const sub: usize = (w << 6) | b;
+        const idx = fine_head[sub];
+        const nxt = nodes[idx].next;
+        fine_head[sub] = nxt;
+        if (nxt == NULL_IDX) {
+            fine_mask[w] &= ~(@as(u64, 1) << @intCast(b));
+            if (fine_mask[w] == 0) {
+                fine_top &= ~(@as(u16, 1) << @intCast(w));
+            }
+        }
+
+        const d = nodes[idx].dist;
         if (d >= best) break;
-        const st = cur.state;
+        const st: u32 = nodes[idx].state;
         if (d > dist[st]) continue;
 
         const u: usize = st >> 2;
@@ -306,7 +378,7 @@ fn runDijkstra(g: T, dist: []u32) u32 {
             const ns: u32 = (@as(u32, e0.to) << 2) | e0.in_dir;
             if (nd < dist[ns]) {
                 dist[ns] = nd;
-                Heap.push(&heap, &heap_len, nd, ns);
+                BQ.push(&coarse_head, &coarse_cnt, &fine_head, &fine_mask, &fine_top, &nodes, &num_q, cur_coarse, nd, ns);
             }
         }
         const cw = (dir + 1) & 3;
@@ -316,7 +388,7 @@ fn runDijkstra(g: T, dist: []u32) u32 {
             const ns: u32 = (@as(u32, e1.to) << 2) | e1.in_dir;
             if (nd < dist[ns]) {
                 dist[ns] = nd;
-                Heap.push(&heap, &heap_len, nd, ns);
+                BQ.push(&coarse_head, &coarse_cnt, &fine_head, &fine_mask, &fine_top, &nodes, &num_q, cur_coarse, nd, ns);
             }
         }
         const ccw = (dir + 3) & 3;
@@ -326,7 +398,7 @@ fn runDijkstra(g: T, dist: []u32) u32 {
             const ns: u32 = (@as(u32, e2.to) << 2) | e2.in_dir;
             if (nd < dist[ns]) {
                 dist[ns] = nd;
-                Heap.push(&heap, &heap_len, nd, ns);
+                BQ.push(&coarse_head, &coarse_cnt, &fine_head, &fine_mask, &fine_top, &nodes, &num_q, cur_coarse, nd, ns);
             }
         }
     }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const aozig = @import("aozig");
 
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
@@ -651,39 +652,52 @@ fn solve2Fallback(input: T) !usize {
     return loops;
 }
 
-pub fn solve2(input: T) !usize {
-    if (!input.use_fast) return solve2Fallback(input);
+const Candidate = extern struct {
+    sr: u8,
+    sc: u8,
+    sdir: u8,
+    pad: u8 = 0,
+};
 
-    const w = input.w;
-    const h = input.h;
-    const n = w * h;
-    const walls = input.walls;
+const PaddedCount = struct {
+    val: usize align(64) = 0,
+};
 
-    // Count turning points first? Upper bound is 1024; fallback if exceeded
-    var tp_r_buf: [1024]u8 = undefined;
-    var tp_c_buf: [1024]u8 = undefined;
-    var num_tps: u16 = 0;
+const JumpBuildCtx = struct {
+    w: usize,
+    h: usize,
+    walls: [*]const u8,
+    col_mask: [*]const [3]u64,
+    row_mask: [*]const [3]u64,
+    row_tp_base: [*]const u16,
+    jump0: [*]u8,
+    jump1: [*]u8,
+    jump2: [*]u8,
+    jump3: [*]u8,
+    jump3_tp: [*]u16,
+    tp_r: [*]u8,
+    tp_c: [*]u8,
+};
 
-    const jump_buf = try alloc.alloc(u8, 4 * n);
-    const jump0 = jump_buf[0..n]; // col * h + row
-    const jump1 = jump_buf[n .. 2 * n]; // row * w + col
-    const jump2 = jump_buf[2 * n .. 3 * n]; // col * h + row
-    const jump3 = jump_buf[3 * n .. 4 * n]; // row * w + col
-    const jump3_tp = try alloc.alloc(u16, n);
+fn buildJumpsWorker(ctx: JumpBuildCtx, tid: usize, n_workers: usize) void {
+    const w = ctx.w;
+    const h = ctx.h;
 
-    for (0..w) |col| {
+    const col_start = (w * tid) / n_workers;
+    const col_end = (w * (tid + 1)) / n_workers;
+    for (col_start..col_end) |col| {
         const col_off = col * h;
-        const cm = input.col_mask[col];
+        const cm = ctx.col_mask[col];
         var prev_r: usize = 0;
         var last_up: u8 = 255;
-        for (0..3) |wi| {
+        inline for (0..3) |wi| {
             var bits = cm[wi];
             while (bits != 0) {
                 const b = @ctz(bits);
                 const row = wi * 64 + b;
                 if (row > prev_r) {
-                    @memset(jump0[col_off + prev_r .. col_off + row], last_up);
-                    @memset(jump2[col_off + prev_r .. col_off + row], @intCast(row - 1));
+                    @memset(ctx.jump0[col_off + prev_r .. col_off + row], last_up);
+                    @memset(ctx.jump2[col_off + prev_r .. col_off + row], @intCast(row - 1));
                 }
                 last_up = @intCast(row + 1);
                 prev_r = row + 1;
@@ -691,34 +705,36 @@ pub fn solve2(input: T) !usize {
             }
         }
         if (prev_r < h) {
-            @memset(jump0[col_off + prev_r .. col_off + h], last_up);
-            @memset(jump2[col_off + prev_r .. col_off + h], 255);
+            @memset(ctx.jump0[col_off + prev_r .. col_off + h], last_up);
+            @memset(ctx.jump2[col_off + prev_r .. col_off + h], 255);
         }
     }
 
-    for (0..h) |row| {
+    const row_start = (h * tid) / n_workers;
+    const row_end = (h * (tid + 1)) / n_workers;
+    for (row_start..row_end) |row| {
         const row_off = row * w;
-        const rm = input.row_mask[row];
+        const rm = ctx.row_mask[row];
         var prev_c: usize = 0;
         var last_left: u8 = 255;
         var last_tp: u16 = 0xFFFF;
-        for (0..3) |wi| {
+        var next_tp_id: u16 = ctx.row_tp_base[row];
+        inline for (0..3) |wi| {
             var bits = rm[wi];
             while (bits != 0) {
                 const b = @ctz(bits);
                 const col = wi * 64 + b;
                 if (col > prev_c) {
-                    @memset(jump3[row_off + prev_c .. row_off + col], last_left);
-                    @memset(jump3_tp[row_off + prev_c .. row_off + col], last_tp);
-                    @memset(jump1[row_off + prev_c .. row_off + col], @intCast(col - 1));
+                    @memset(ctx.jump3[row_off + prev_c .. row_off + col], last_left);
+                    @memset(ctx.jump3_tp[row_off + prev_c .. row_off + col], last_tp);
+                    @memset(ctx.jump1[row_off + prev_c .. row_off + col], @intCast(col - 1));
                 }
-                if (col + 1 < w and walls[row_off + col + 1] == 0) {
-                    if (num_tps >= 1024) return solve2Fallback(input);
-                    const tid = num_tps;
-                    num_tps += 1;
-                    tp_r_buf[tid] = @intCast(row);
-                    tp_c_buf[tid] = @intCast(col + 1);
-                    last_tp = tid;
+                if (col + 1 < w and ctx.walls[row_off + col + 1] == 0) {
+                    const tp_id = next_tp_id;
+                    next_tp_id += 1;
+                    ctx.tp_r[tp_id] = @intCast(row);
+                    ctx.tp_c[tp_id] = @intCast(col + 1);
+                    last_tp = tp_id;
                     last_left = @intCast(col + 1);
                 } else {
                     last_tp = 0xFFFF;
@@ -729,13 +745,152 @@ pub fn solve2(input: T) !usize {
             }
         }
         if (prev_c < w) {
-            @memset(jump3[row_off + prev_c .. row_off + w], last_left);
-            @memset(jump3_tp[row_off + prev_c .. row_off + w], last_tp);
-            @memset(jump1[row_off + prev_c .. row_off + w], 255);
+            @memset(ctx.jump3[row_off + prev_c .. row_off + w], last_left);
+            @memset(ctx.jump3_tp[row_off + prev_c .. row_off + w], last_tp);
+            @memset(ctx.jump1[row_off + prev_c .. row_off + w], 255);
         }
     }
+}
 
-    const nt = @as(usize, num_tps);
+const LoopCheckCtx = struct {
+    w: usize,
+    h: usize,
+    nt: usize,
+    jump0: []const u8,
+    jump1: []const u8,
+    jump2: []const u8,
+    jump3: []const u8,
+    jump3_tp: []const u16,
+    tp_r: *const [1024]u8,
+    tp_c: *const [1024]u8,
+    tp_cycles: *const [1024]TpCycle,
+    tp_masks: *const [1024]ExitMask,
+    tp_preloop: *const [1024]bool,
+    cands: []const Candidate,
+    next_idx: *std.atomic.Value(usize),
+    results: *[aozig.pool.max_workers]PaddedCount,
+};
+
+fn checkLoopsWorker(ctx: LoopCheckCtx, tid: usize, _: usize) void {
+    var seen_tp: [1024]u16 = undefined;
+    @memset(seen_tp[0..ctx.nt], 0);
+    var gen: u16 = 0;
+    var local_loops: usize = 0;
+
+    const dr_tab = [4]i16{ 0, -1, 0, 1 };
+    const dc_tab = [4]i16{ -1, 0, 1, 0 };
+    const n_cands = ctx.cands.len;
+    const chunk: usize = 32;
+
+    while (true) {
+        const start = ctx.next_idx.fetchAdd(chunk, .monotonic);
+        if (start >= n_cands) break;
+        const end = @min(start + chunk, n_cands);
+        for (ctx.cands[start..end]) |cand| {
+            gen +%= 1;
+            if (gen == 0) {
+                @memset(seen_tp[0..ctx.nt], 0);
+                gen = 1;
+            }
+            const sdir: u2 = @intCast(cand.sdir);
+            const or_r: u8 = @intCast(@as(i16, cand.sr) + dr_tab[sdir]);
+            const oc_c: u8 = @intCast(@as(i16, cand.sc) + dc_tab[sdir]);
+            if (isLoopTp(
+                ctx.w,
+                ctx.h,
+                ctx.jump0,
+                ctx.jump1,
+                ctx.jump2,
+                ctx.jump3,
+                ctx.jump3_tp,
+                ctx.tp_r,
+                ctx.tp_c,
+                ctx.tp_cycles,
+                ctx.tp_masks,
+                ctx.tp_preloop,
+                &seen_tp,
+                gen,
+                cand.sr,
+                cand.sc,
+                sdir,
+                or_r,
+                oc_c,
+            )) {
+                local_loops += 1;
+            }
+        }
+    }
+    ctx.results[tid].val = local_loops;
+}
+
+pub fn solve2(input: T) !usize {
+    if (!input.use_fast) return solve2Fallback(input);
+
+    const w = input.w;
+    const h = input.h;
+    const n = w * h;
+    const walls = input.walls;
+
+    var tp_r_buf: [1024]u8 = undefined;
+    var tp_c_buf: [1024]u8 = undefined;
+
+    var row_tp_base: [192]u16 = undefined;
+    var num_tps_total: usize = 0;
+    const max_col = w - 1;
+    var valid_mask: [3]u64 = .{ 0, 0, 0 };
+    inline for (0..3) |wi| {
+        const lo = wi * 64;
+        if (max_col > lo) {
+            if (max_col >= lo + 64) {
+                valid_mask[wi] = ~@as(u64, 0);
+            } else {
+                valid_mask[wi] = (@as(u64, 1) << @intCast(max_col - lo)) - 1;
+            }
+        }
+    }
+    for (0..h) |row| {
+        row_tp_base[row] = @intCast(num_tps_total);
+        const rm = input.row_mask[row];
+        const next0 = (rm[0] >> 1) | (rm[1] << 63);
+        const next1 = (rm[1] >> 1) | (rm[2] << 63);
+        const next2 = rm[2] >> 1;
+        const tp0 = rm[0] & ~next0 & valid_mask[0];
+        const tp1 = rm[1] & ~next1 & valid_mask[1];
+        const tp2 = rm[2] & ~next2 & valid_mask[2];
+        num_tps_total += @popCount(tp0) + @popCount(tp1) + @popCount(tp2);
+    }
+    if (num_tps_total > 1024) return solve2Fallback(input);
+    const nt = num_tps_total;
+
+    const jump_buf = try alloc.alloc(u8, 4 * n);
+    const jump0 = jump_buf[0..n]; // col * h + row
+    const jump1 = jump_buf[n .. 2 * n]; // row * w + col
+    const jump2 = jump_buf[2 * n .. 3 * n]; // col * h + row
+    const jump3 = jump_buf[3 * n .. 4 * n]; // row * w + col
+    const jump3_tp = try alloc.alloc(u16, n);
+
+    const jb_ctx = JumpBuildCtx{
+        .w = w,
+        .h = h,
+        .walls = walls.ptr,
+        .col_mask = input.col_mask.ptr,
+        .row_mask = input.row_mask.ptr,
+        .row_tp_base = &row_tp_base,
+        .jump0 = jump0.ptr,
+        .jump1 = jump1.ptr,
+        .jump2 = jump2.ptr,
+        .jump3 = jump3.ptr,
+        .jump3_tp = jump3_tp.ptr,
+        .tp_r = &tp_r_buf,
+        .tp_c = &tp_c_buf,
+    };
+
+    if (w >= 32 and h >= 32) {
+        aozig.pool.runLimited(6, jb_ctx, buildJumpsWorker);
+    } else {
+        buildJumpsWorker(jb_ctx, 0, 1);
+    }
+
     var tp_cycles: [1024]TpCycle = undefined;
     var tp_masks: [1024]ExitMask = undefined;
     var tp_state: [1024]u8 = undefined;
@@ -827,79 +982,163 @@ pub fn solve2(input: T) !usize {
         }
     }
 
-    const visited = try alloc.alloc(u8, n);
-    @memset(visited, 0);
-    var seen_tp: [1024]u16 = undefined;
-    @memset(seen_tp[0..nt], 0);
+    var vis: [192][3]u64 = @splat(.{ 0, 0, 0 });
+    const cands_buf = try alloc.alloc(Candidate, n);
+    var n_cands: usize = 0;
 
-    var r = input.start_r;
-    var c = input.start_c;
+    var r: usize = input.start_r;
+    var c: usize = input.start_c;
     var dir: u2 = 0;
-    visited[r * w + c] = 1;
-    var gen: u16 = 0;
-    var loops: usize = 0;
+    vis[r][c >> 6] |= @as(u64, 1) << @intCast(c & 63);
 
     while (true) {
-        var nr = r;
-        var nc = c;
         switch (dir) {
             0 => {
-                if (r == 0) break;
-                nr = r - 1;
+                const jr = jump0[c * h + r];
+                const stop: usize = if (jr == 255) 0 else jr;
+                const cw = c >> 6;
+                const cb = @as(u64, 1) << @intCast(c & 63);
+                var rr = r;
+                while (rr > stop) : (rr -= 1) {
+                    const nr = rr - 1;
+                    if ((vis[nr][cw] & cb) == 0) {
+                        vis[nr][cw] |= cb;
+                        cands_buf[n_cands] = .{ .sr = @intCast(rr), .sc = @intCast(c), .sdir = 1 };
+                        n_cands += 1;
+                    }
+                }
+                if (jr == 255) break;
+                r = jr;
+                dir = 1;
             },
             1 => {
-                if (c + 1 == w) break;
-                nc = c + 1;
+                const jc = jump1[r * w + c];
+                const stop: usize = if (jc == 255) w - 1 else jc;
+                var cc = c;
+                while (cc < stop) : (cc += 1) {
+                    const nc = cc + 1;
+                    const cw = nc >> 6;
+                    const cb = @as(u64, 1) << @intCast(nc & 63);
+                    if ((vis[r][cw] & cb) == 0) {
+                        vis[r][cw] |= cb;
+                        cands_buf[n_cands] = .{ .sr = @intCast(r), .sc = @intCast(cc), .sdir = 2 };
+                        n_cands += 1;
+                    }
+                }
+                if (jc == 255) break;
+                c = jc;
+                dir = 2;
             },
             2 => {
-                if (r + 1 == h) break;
-                nr = r + 1;
+                const jr = jump2[c * h + r];
+                const stop: usize = if (jr == 255) h - 1 else jr;
+                const cw = c >> 6;
+                const cb = @as(u64, 1) << @intCast(c & 63);
+                var rr = r;
+                while (rr < stop) : (rr += 1) {
+                    const nr = rr + 1;
+                    if ((vis[nr][cw] & cb) == 0) {
+                        vis[nr][cw] |= cb;
+                        cands_buf[n_cands] = .{ .sr = @intCast(rr), .sc = @intCast(c), .sdir = 3 };
+                        n_cands += 1;
+                    }
+                }
+                if (jr == 255) break;
+                r = jr;
+                dir = 3;
             },
             3 => {
-                if (c == 0) break;
-                nc = c - 1;
+                const jc = jump3[r * w + c];
+                const stop: usize = if (jc == 255) 0 else jc;
+                var cc = c;
+                while (cc > stop) : (cc -= 1) {
+                    const nc = cc - 1;
+                    const cw = nc >> 6;
+                    const cb = @as(u64, 1) << @intCast(nc & 63);
+                    if ((vis[r][cw] & cb) == 0) {
+                        vis[r][cw] |= cb;
+                        cands_buf[n_cands] = .{ .sr = @intCast(r), .sc = @intCast(cc), .sdir = 0 };
+                        n_cands += 1;
+                    }
+                }
+                if (jc == 255) break;
+                c = jc;
+                dir = 0;
             },
-        }
-        const npos = nr * w + nc;
-        if (walls[npos] != 0) {
-            dir +%= 1;
-        } else {
-            if (visited[npos] == 0) {
-                visited[npos] = 1;
-                gen +%= 1;
-                if (gen == 0) {
-                    @memset(seen_tp[0..nt], 0);
-                    gen = 1;
-                }
-                if (isLoopTp(
-                    w,
-                    h,
-                    jump0,
-                    jump1,
-                    jump2,
-                    jump3,
-                    jump3_tp,
-                    &tp_r_buf,
-                    &tp_c_buf,
-                    &tp_cycles,
-                    &tp_masks,
-                    &tp_preloop,
-                    &seen_tp,
-                    gen,
-                    @intCast(r),
-                    @intCast(c),
-                    dir +% 1,
-                    @intCast(nr),
-                    @intCast(nc),
-                )) {
-                    loops += 1;
-                }
-            }
-            r = nr;
-            c = nc;
         }
     }
 
+    const cands = cands_buf[0..n_cands];
+    if (n_cands < 64 or w < 32) {
+        var seen_tp: [1024]u16 = undefined;
+        @memset(seen_tp[0..nt], 0);
+        var gen: u16 = 0;
+        var loops: usize = 0;
+        const dr_tab = [4]i16{ 0, -1, 0, 1 };
+        const dc_tab = [4]i16{ -1, 0, 1, 0 };
+        for (cands) |cand| {
+            gen +%= 1;
+            if (gen == 0) {
+                @memset(seen_tp[0..nt], 0);
+                gen = 1;
+            }
+            const sdir: u2 = @intCast(cand.sdir);
+            const or_r: u8 = @intCast(@as(i16, cand.sr) + dr_tab[sdir]);
+            const oc_c: u8 = @intCast(@as(i16, cand.sc) + dc_tab[sdir]);
+            if (isLoopTp(
+                w,
+                h,
+                jump0,
+                jump1,
+                jump2,
+                jump3,
+                jump3_tp,
+                &tp_r_buf,
+                &tp_c_buf,
+                &tp_cycles,
+                &tp_masks,
+                &tp_preloop,
+                &seen_tp,
+                gen,
+                cand.sr,
+                cand.sc,
+                sdir,
+                or_r,
+                oc_c,
+            )) {
+                loops += 1;
+            }
+        }
+        return loops;
+    }
+
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    var results: [aozig.pool.max_workers]PaddedCount = @splat(.{});
+    const ctx = LoopCheckCtx{
+        .w = w,
+        .h = h,
+        .nt = nt,
+        .jump0 = jump0,
+        .jump1 = jump1,
+        .jump2 = jump2,
+        .jump3 = jump3,
+        .jump3_tp = jump3_tp,
+        .tp_r = &tp_r_buf,
+        .tp_c = &tp_c_buf,
+        .tp_cycles = &tp_cycles,
+        .tp_masks = &tp_masks,
+        .tp_preloop = &tp_preloop,
+        .cands = cands,
+        .next_idx = &next_idx,
+        .results = &results,
+    };
+    aozig.pool.runLimited(14, ctx, checkLoopsWorker);
+
+    var loops: usize = 0;
+    const nw = @min(@as(usize, 14), aozig.pool.workerCount());
+    for (0..nw) |tid| {
+        loops += results[tid].val;
+    }
     return loops;
 }
 

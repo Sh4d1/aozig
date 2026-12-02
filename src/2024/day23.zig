@@ -3,128 +3,78 @@ const std = @import("std");
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
 const Graph = struct {
-    n: u16,
-    t_start: u16,
-    t_end: u16,
-    names: []const [2]u8,
-    adj_bits: []const [11]u64,
-    adj_buf: []const u16,
-    adj_off: []const u32,
+    adj_bits: [676][11]u64,
+    deg: [676]u16,
 };
 
-const T = Graph;
-
-inline fn encodeName(a: u8, b: u8) u16 {
-    return @as(u16, a - 'a') * 26 + @as(u16, b - 'a');
-}
+const T = *Graph;
 
 pub fn parse(input: []const u8) !T {
-    var raw_edges: std.ArrayList([2]u16) = .empty;
-    var present: [676]bool = @splat(false);
+    const g = try alloc.create(Graph);
+    @memset(&g.adj_bits, @as([11]u64, @splat(0)));
+    @memset(&g.deg, 0);
 
     var i: usize = 0;
+    while (i + 6 <= input.len and input[i + 5] == '\n') : (i += 6) {
+        const c1: usize = @as(usize, input[i] - 'a') * 26 + (input[i + 1] - 'a');
+        const c2: usize = @as(usize, input[i + 3] - 'a') * 26 + (input[i + 4] - 'a');
+        g.adj_bits[c1][c2 >> 6] |= @as(u64, 1) << @intCast(c2 & 63);
+        g.adj_bits[c2][c1 >> 6] |= @as(u64, 1) << @intCast(c1 & 63);
+        g.deg[c1] += 1;
+        g.deg[c2] += 1;
+    }
+
     while (i < input.len) {
         while (i < input.len and (input[i] == '\n' or input[i] == '\r')) : (i += 1) {}
         if (i + 5 > input.len) break;
-        const c1 = encodeName(input[i], input[i + 1]);
-        const c2 = encodeName(input[i + 3], input[i + 4]);
+        const c1: usize = @as(usize, input[i] - 'a') * 26 + (input[i + 1] - 'a');
+        const c2: usize = @as(usize, input[i + 3] - 'a') * 26 + (input[i + 4] - 'a');
         i += 5;
-        present[c1] = true;
-        present[c2] = true;
-        try raw_edges.append(alloc, .{ c1, c2 });
+        g.adj_bits[c1][c2 >> 6] |= @as(u64, 1) << @intCast(c2 & 63);
+        g.adj_bits[c2][c1 >> 6] |= @as(u64, 1) << @intCast(c1 & 63);
+        g.deg[c1] += 1;
+        g.deg[c2] += 1;
     }
 
-    var code_to_id: [676]u16 = @splat(0);
-    var n: u16 = 0;
-    var t_start: u16 = 0;
-    var t_end: u16 = 0;
-    var set_t_start = false;
-    var set_t_end = false;
-
-    for (0..676) |c| {
-        if (!set_t_start and c >= 19 * 26) {
-            t_start = n;
-            set_t_start = true;
-        }
-        if (!set_t_end and c >= 20 * 26) {
-            t_end = n;
-            set_t_end = true;
-        }
-        if (present[c]) {
-            code_to_id[c] = n;
-            n += 1;
-        }
-    }
-    if (!set_t_start) t_start = n;
-    if (!set_t_end) t_end = n;
-
-    const names = try alloc.alloc([2]u8, n);
-    for (0..676) |c| {
-        if (present[c]) {
-            names[code_to_id[c]] = .{
-                @as(u8, @intCast(c / 26)) + 'a',
-                @as(u8, @intCast(c % 26)) + 'a',
-            };
-        }
-    }
-
-    const deg = try alloc.alloc(u32, n);
-    @memset(deg, 0);
-    for (raw_edges.items) |e| {
-        deg[code_to_id[e[0]]] += 1;
-        deg[code_to_id[e[1]]] += 1;
-    }
-
-    const adj_off = try alloc.alloc(u32, n + 1);
-    var total_adj: u32 = 0;
-    for (0..n) |u| {
-        adj_off[u] = total_adj;
-        total_adj += deg[u];
-    }
-    adj_off[n] = total_adj;
-
-    const adj_buf = try alloc.alloc(u16, total_adj);
-    const cur = try alloc.alloc(u32, n);
-    @memcpy(cur, adj_off[0..n]);
-
-    const adj_bits = try alloc.alloc([11]u64, n);
-    @memset(adj_bits, @as([11]u64, @splat(0)));
-
-    for (raw_edges.items) |e| {
-        const u = code_to_id[e[0]];
-        const v = code_to_id[e[1]];
-        adj_buf[cur[u]] = v;
-        cur[u] += 1;
-        adj_buf[cur[v]] = u;
-        cur[v] += 1;
-
-        adj_bits[u][v >> 6] |= @as(u64, 1) << @intCast(v & 63);
-        adj_bits[v][u >> 6] |= @as(u64, 1) << @intCast(u & 63);
-    }
-
-    return .{
-        .n = n,
-        .t_start = t_start,
-        .t_end = t_end,
-        .names = names,
-        .adj_bits = adj_bits,
-        .adj_buf = adj_buf,
-        .adj_off = adj_off,
-    };
+    return g;
 }
 
 pub fn solve1(g: T) !u64 {
+    const t_start: usize = 19 * 26; // "ta" = 494
+    const t_end: usize = 20 * 26; // "ua" = 520
     var count: u64 = 0;
-    for (g.t_start..g.t_end) |a| {
-        const nbrs = g.adj_buf[g.adj_off[a]..g.adj_off[a + 1]];
-        for (nbrs, 0..) |b, idx1| {
-            if (b >= g.t_start and b < a) continue;
-            const b_bits = &g.adj_bits[b];
-            for (nbrs[idx1 + 1 ..]) |c| {
-                if (c >= g.t_start and c < a) continue;
-                if ((b_bits[c >> 6] & (@as(u64, 1) << @intCast(c & 63))) != 0) {
-                    count += 1;
+
+    for (t_start..t_end) |a| {
+        if (g.deg[a] < 2) continue;
+        var mask = g.adj_bits[a];
+        // Exclude t-nodes < a: bits in [t_start .. a)
+        // t_start = 494 -> word 7 (bits 448..511), bit 46..63; word 8 (bits 512..575), bit 0..7
+        const a_w = a >> 6;
+        if (a_w == 7) {
+            const lo_keep: u64 = (@as(u64, 1) << 46) - 1;
+            const hi_keep: u64 = (~@as(u64, 0)) << @intCast(a & 63);
+            mask[7] &= lo_keep | hi_keep;
+        } else {
+            // a_w == 8: clear bits 46..63 of word 7, and bits 0..(a&63)-1 of word 8
+            mask[7] &= (@as(u64, 1) << 46) - 1;
+            mask[8] &= (~@as(u64, 0)) << @intCast(a & 63);
+        }
+
+        // For each neighbor b in mask, count neighbors c > b also in mask
+        var rem = mask;
+        for (0..11) |w| {
+            var bits = mask[w];
+            while (bits != 0) : (bits &= bits - 1) {
+                const bit_pos: u6 = @intCast(@ctz(bits));
+                const b = w * 64 + bit_pos;
+                // Clear b from rem so only c > b remain
+                rem[w] &= ~(@as(u64, 1) << bit_pos);
+                const b_bits = &g.adj_bits[b];
+                var common: u64 = 0;
+                for (w..11) |k| {
+                    common += @popCount(rem[k] & b_bits[k]);
                 }
+                count += common;
             }
         }
     }
@@ -227,17 +177,61 @@ pub fn solve2(g: T) ![]const u8 {
     var best_nodes: [676]u16 = undefined;
     var best_len: usize = 0;
 
-    for (0..g.n) |v| {
-        const nbrs = g.adj_buf[g.adj_off[v]..g.adj_off[v + 1]];
-        var cand_buf: [676]u16 = undefined;
-        var cand_len: usize = 0;
-        for (nbrs) |w| {
-            if (w > v) {
-                cand_buf[cand_len] = w;
-                cand_len += 1;
-            }
+    for (0..676) |v| {
+        if (1 + g.deg[v] <= best_len) continue;
+
+        const w0 = v >> 6;
+        const v_bit = @as(u64, 1) << @intCast(v & 63);
+        const hi_mask = ((~@as(u64, 0)) << @intCast(v & 63)) ^ v_bit;
+
+        var cand_mask: [11]u64 = @splat(0);
+        cand_mask[w0] = g.adj_bits[v][w0] & hi_mask;
+        var cand_len: usize = @popCount(cand_mask[w0]);
+        for (w0 + 1..11) |w| {
+            const word = g.adj_bits[v][w];
+            cand_mask[w] = word;
+            cand_len += @popCount(word);
         }
         if (1 + cand_len <= best_len) continue;
+
+        var cand_buf: [676]u16 = undefined;
+        var ci: usize = 0;
+        for (w0..11) |w| {
+            var bits = cand_mask[w];
+            while (bits != 0) : (bits &= bits - 1) {
+                cand_buf[ci] = @intCast(w * 64 + @ctz(bits));
+                ci += 1;
+            }
+        }
+
+        // Degree-in-cand filter: any vertex in a clique of size > best_len
+        // must have >= best_len - 1 neighbors inside cand_mask.
+        if (best_len >= 2) {
+            const need = best_len - 1;
+            var filtered_len: usize = 0;
+            var filtered_mask: [11]u64 = @splat(0);
+            for (0..cand_len) |idx| {
+                const u = cand_buf[idx];
+                const u_bits = &g.adj_bits[u];
+                var d_in: usize = 0;
+                for (w0..11) |k| {
+                    d_in += @popCount(cand_mask[k] & u_bits[k]);
+                }
+                if (d_in >= need) {
+                    cand_buf[filtered_len] = u;
+                    filtered_len += 1;
+                    filtered_mask[u >> 6] |= @as(u64, 1) << @intCast(u & 63);
+                } else {
+                    if (filtered_len + (cand_len - idx - 1) < best_len) {
+                        filtered_len = 0;
+                        break;
+                    }
+                }
+            }
+            if (filtered_len < best_len) continue;
+            cand_len = filtered_len;
+            cand_mask = filtered_mask;
+        }
 
         if (cand_len <= 64) {
             var local_adj: [64]u64 = @splat(0);
@@ -259,13 +253,9 @@ pub fn solve2(g: T) ![]const u8 {
             const p_mask: u64 = if (cand_len == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(cand_len)) - 1;
             bronKerbosch64(&local_adj, &cur_clique, 1, &cand64, p_mask, &best_nodes, &best_len);
         } else {
-            var p: [11]u64 = @splat(0);
-            for (cand_buf[0..cand_len]) |w| {
-                p[w >> 6] |= @as(u64, 1) << @intCast(w & 63);
-            }
             var cur_clique: [676]u16 = undefined;
             cur_clique[0] = @intCast(v);
-            bronKerboschGeneral(g, &cur_clique, 1, p, &best_nodes, &best_len);
+            bronKerboschGeneral(g, &cur_clique, 1, cand_mask, &best_nodes, &best_len);
         }
     }
 
@@ -275,8 +265,8 @@ pub fn solve2(g: T) ![]const u8 {
     const out = try alloc.alloc(u8, best_len * 3 - 1);
     for (best_nodes[0..best_len], 0..) |id, idx| {
         if (idx > 0) out[idx * 3 - 1] = ',';
-        out[idx * 3] = g.names[id][0];
-        out[idx * 3 + 1] = g.names[id][1];
+        out[idx * 3] = @as(u8, @intCast(id / 26)) + 'a';
+        out[idx * 3 + 1] = @as(u8, @intCast(id % 26)) + 'a';
     }
     return out;
 }

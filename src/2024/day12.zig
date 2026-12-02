@@ -28,10 +28,10 @@ pub fn parse(input: []const u8) !T {
         i += w;
     }
 
-    const stride = w + 66;
-    const data = try alloc.alloc(u8, stride * (h + 2));
+    const stride = w + 2;
+    const data = try alloc.alloc(u8, stride * (h + 2) + 64);
     @memset(data[0..stride], 0);
-    @memset(data[(h + 1) * stride ..][0..stride], 0);
+    @memset(data[(h + 1) * stride ..][0 .. stride + 64], 0);
 
     var r: usize = 1;
     i = 0;
@@ -43,7 +43,7 @@ pub fn parse(input: []const u8) !T {
         const row = data[r * stride ..][0..stride];
         row[0] = 0;
         @memcpy(row[1 .. 1 + w], input[i .. i + w]);
-        @memset(row[1 + w .. stride], 0);
+        row[1 + w] = 0;
         r += 1;
         i += w;
     }
@@ -77,28 +77,29 @@ inline fn findRoot(parent: [*]u16, x0: u16) u16 {
     return x;
 }
 
-pub fn solve1(grid: T) !u64 {
+fn processStrip1(
+    grid: T,
+    r_start: usize,
+    r_end: usize,
+    id_base: u16,
+    parent: [*]u16,
+    area: [*]u16,
+    perim: [*]u16,
+    top_out: ?[*]u16,
+    bot_out: ?[*]u16,
+    prev_buf: [*]u16,
+    cur_buf: [*]u16,
+) u16 {
     const w = grid.w;
-    const h = grid.h;
     const stride = grid.stride;
-    const max_runs = w * h;
-
-    const parent_buf = try alloc.alloc(u16, max_runs);
-    const area_buf = try alloc.alloc(u16, max_runs);
-    const perim_buf = try alloc.alloc(u16, max_runs);
-    const parent = parent_buf.ptr;
-    const area = area_buf.ptr;
-    const perim = perim_buf.ptr;
-
-    const prev_run_buf = try alloc.alloc(u16, w);
-    const cur_run_buf = try alloc.alloc(u16, w);
-    var prev_run = prev_run_buf.ptr;
-    var cur_run = cur_run_buf.ptr;
-
     const data = grid.data.ptr;
-    var num_runs: u16 = 0;
 
-    for (1..h + 1) |r| {
+    var prev_run = prev_buf;
+    var cur_run = cur_buf;
+    var num_runs: u16 = id_base;
+
+    for (r_start..r_end) |r| {
+        const is_first = (r == r_start);
         const cur_row = data + r * stride + 1;
         const up_row = cur_row - stride;
 
@@ -127,7 +128,7 @@ pub fn solve1(grid: T) !u64 {
                 const top_matches: u16 = @intCast(@popCount(overlap));
 
                 var rid: u16 = undefined;
-                var starts = overlap & ~(overlap << 1);
+                var starts = if (is_first) @as(u64, 0) else (overlap & ~(overlap << 1));
                 if (cont) {
                     rid = findRoot(parent, prev_rid);
                     area[rid] += len;
@@ -167,40 +168,177 @@ pub fn solve1(grid: T) !u64 {
             }
         }
 
+        if (is_first) {
+            if (top_out) |tout| @memcpy(tout[0..w], cur_run[0..w]);
+        }
         const tmp = prev_run;
         prev_run = cur_run;
         cur_run = tmp;
     }
 
-    var total: u64 = 0;
-    for (area_buf[0..num_runs], perim_buf[0..num_runs]) |a, p| {
-        total += @as(u64, a) * @as(u64, p);
-    }
-    return total;
+    if (bot_out) |bout| @memcpy(bout[0..w], prev_run[0..w]);
+    return num_runs - id_base;
 }
 
-pub fn solve2(grid: T) !u64 {
+pub fn solve1(grid: T) !u64 {
     const w = grid.w;
     const h = grid.h;
-    const stride = grid.stride;
     const max_runs = w * h;
 
     const parent_buf = try alloc.alloc(u16, max_runs);
     const area_buf = try alloc.alloc(u16, max_runs);
-    const corners_buf = try alloc.alloc(u16, max_runs);
+    const perim_buf = try alloc.alloc(u16, max_runs);
+
+    if (h < 32 or w > 512) {
+        const prev_run_buf = try alloc.alloc(u16, w);
+        const cur_run_buf = try alloc.alloc(u16, w);
+        const n_runs = processStrip1(
+            grid,
+            1,
+            h + 1,
+            0,
+            parent_buf.ptr,
+            area_buf.ptr,
+            perim_buf.ptr,
+            null,
+            null,
+            prev_run_buf.ptr,
+            cur_run_buf.ptr,
+        );
+        var total: u64 = 0;
+        for (area_buf[0..n_runs], perim_buf[0..n_runs]) |a, p| {
+            total += @as(u64, a) * @as(u64, p);
+        }
+        return total;
+    }
+
+    const K: usize = 8;
+    const seam_buf = try alloc.alloc(u16, 2 * K * w);
+    var strip_counts: [K]u16 = @splat(0);
+    var actual_nw: usize = 1;
+
+    const Ctx = struct {
+        grid: T,
+        parent: [*]u16,
+        area: [*]u16,
+        perim: [*]u16,
+        seam_buf: [*]u16,
+        strip_counts: *[K]u16,
+        actual_nw: *usize,
+    };
+    const ctx = Ctx{
+        .grid = grid,
+        .parent = parent_buf.ptr,
+        .area = area_buf.ptr,
+        .perim = perim_buf.ptr,
+        .seam_buf = seam_buf.ptr,
+        .strip_counts = &strip_counts,
+        .actual_nw = &actual_nw,
+    };
+
+    aozig.pool.runLimited(K, ctx, struct {
+        fn work(c: Ctx, tid: usize, nw: usize) void {
+            if (tid == 0) c.actual_nw.* = nw;
+            const gh = c.grid.h;
+            const gw = c.grid.w;
+            const r_start = 1 + (tid * gh) / nw;
+            const r_end = 1 + ((tid + 1) * gh) / nw;
+            const id_base: u16 = @intCast((r_start - 1) * gw);
+            var prev_stack: [512]u16 = undefined;
+            var cur_stack: [512]u16 = undefined;
+            const top_ptr = c.seam_buf + tid * 2 * gw;
+            const bot_ptr = top_ptr + gw;
+            c.strip_counts[tid] = processStrip1(
+                c.grid,
+                r_start,
+                r_end,
+                id_base,
+                c.parent,
+                c.area,
+                c.perim,
+                if (tid > 0) top_ptr else null,
+                if (tid + 1 < nw) bot_ptr else null,
+                &prev_stack,
+                &cur_stack,
+            );
+        }
+    }.work);
+
     const parent = parent_buf.ptr;
     const area = area_buf.ptr;
-    const corners = corners_buf.ptr;
-
-    const prev_run_buf = try alloc.alloc(u16, w);
-    const cur_run_buf = try alloc.alloc(u16, w);
-    var prev_run = prev_run_buf.ptr;
-    var cur_run = cur_run_buf.ptr;
-
+    const perim = perim_buf.ptr;
     const data = grid.data.ptr;
-    var num_runs: u16 = 0;
+    const stride = grid.stride;
+    const nw = actual_nw;
 
-    for (1..h + 1) |r| {
+    // Merge seams serially
+    for (0..nw - 1) |s| {
+        const r_seam = 1 + ((s + 1) * h) / nw;
+        const cur_row = data + r_seam * stride + 1;
+        const up_row = cur_row - stride;
+        const bot_runs = seam_buf.ptr + (s * 2 + 1) * w;
+        const top_runs = seam_buf.ptr + (s + 1) * 2 * w;
+
+        var c_base: usize = 0;
+        while (c_base < w) : (c_base += 64) {
+            const rem = w - c_base;
+            const valid_mask: u64 = if (rem >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+            const eq = eqMask64(cur_row + c_base, up_row + c_base) & valid_mask;
+            if (eq == 0) continue;
+            const same_left = eqMask64(cur_row + c_base, cur_row + c_base - 1) & valid_mask;
+            const skip = (eq << 1) & eq & same_left;
+            var check = eq & ~skip;
+            while (check != 0) {
+                const j = @ctz(check);
+                check &= check - 1;
+                const col = c_base + j;
+                const r_top = findRoot(parent, top_runs[col]);
+                const r_bot = findRoot(parent, bot_runs[col]);
+                if (r_top != r_bot) {
+                    parent[r_bot] = r_top;
+                    area[r_top] += area[r_bot];
+                    perim[r_top] += perim[r_bot];
+                    area[r_bot] = 0;
+                }
+            }
+        }
+    }
+
+    var total: u64 = 0;
+    for (0..nw) |s| {
+        const r_start = 1 + (s * h) / nw;
+        const id_base: usize = (r_start - 1) * w;
+        const cnt: usize = strip_counts[s];
+        for (area_buf[id_base .. id_base + cnt], perim_buf[id_base .. id_base + cnt]) |a, p| {
+            total += @as(u64, a) * @as(u64, p);
+        }
+    }
+    return total;
+}
+
+fn processStrip2(
+    grid: T,
+    r_start: usize,
+    r_end: usize,
+    id_base: u16,
+    parent: [*]u16,
+    area: [*]u16,
+    corners: [*]u16,
+    top_out: ?[*]u16,
+    bot_out: ?[*]u16,
+    prev_buf: [*]u16,
+    cur_buf: [*]u16,
+) u16 {
+    const w = grid.w;
+    const stride = grid.stride;
+    const data = grid.data.ptr;
+
+    var prev_run = prev_buf;
+    var cur_run = cur_buf;
+    var num_runs: u16 = id_base;
+
+    for (r_start..r_end) |r| {
+        const is_first = (r == r_start);
         const cur_row = data + r * stride + 1;
         const up_row = cur_row - stride;
         const dn_row = cur_row + stride;
@@ -246,7 +384,7 @@ pub fn solve2(grid: T) !u64 {
                 );
 
                 var rid: u16 = undefined;
-                var starts = overlap & ~(overlap << 1);
+                var starts = if (is_first) @as(u64, 0) else (overlap & ~(overlap << 1));
                 if (cont) {
                     rid = findRoot(parent, prev_rid);
                     area[rid] += len;
@@ -286,14 +424,149 @@ pub fn solve2(grid: T) !u64 {
             }
         }
 
+        if (is_first) {
+            if (top_out) |tout| @memcpy(tout[0..w], cur_run[0..w]);
+        }
         const tmp = prev_run;
         prev_run = cur_run;
         cur_run = tmp;
     }
 
+    if (bot_out) |bout| @memcpy(bout[0..w], prev_run[0..w]);
+    return num_runs - id_base;
+}
+
+pub fn solve2(grid: T) !u64 {
+    const w = grid.w;
+    const h = grid.h;
+    const max_runs = w * h;
+
+    const parent_buf = try alloc.alloc(u16, max_runs);
+    const area_buf = try alloc.alloc(u16, max_runs);
+    const corners_buf = try alloc.alloc(u16, max_runs);
+
+    if (h < 32 or w > 512) {
+        const prev_run_buf = try alloc.alloc(u16, w);
+        const cur_run_buf = try alloc.alloc(u16, w);
+        const n_runs = processStrip2(
+            grid,
+            1,
+            h + 1,
+            0,
+            parent_buf.ptr,
+            area_buf.ptr,
+            corners_buf.ptr,
+            null,
+            null,
+            prev_run_buf.ptr,
+            cur_run_buf.ptr,
+        );
+        var total: u64 = 0;
+        for (area_buf[0..n_runs], corners_buf[0..n_runs]) |a, cn| {
+            total += @as(u64, a) * @as(u64, cn);
+        }
+        return total;
+    }
+
+    const K: usize = 8;
+    const seam_buf = try alloc.alloc(u16, 2 * K * w);
+    var strip_counts: [K]u16 = @splat(0);
+    var actual_nw: usize = 1;
+
+    const Ctx = struct {
+        grid: T,
+        parent: [*]u16,
+        area: [*]u16,
+        corners: [*]u16,
+        seam_buf: [*]u16,
+        strip_counts: *[K]u16,
+        actual_nw: *usize,
+    };
+    const ctx = Ctx{
+        .grid = grid,
+        .parent = parent_buf.ptr,
+        .area = area_buf.ptr,
+        .corners = corners_buf.ptr,
+        .seam_buf = seam_buf.ptr,
+        .strip_counts = &strip_counts,
+        .actual_nw = &actual_nw,
+    };
+
+    aozig.pool.runLimited(K, ctx, struct {
+        fn work(c: Ctx, tid: usize, nw: usize) void {
+            if (tid == 0) c.actual_nw.* = nw;
+            const gh = c.grid.h;
+            const gw = c.grid.w;
+            const r_start = 1 + (tid * gh) / nw;
+            const r_end = 1 + ((tid + 1) * gh) / nw;
+            const id_base: u16 = @intCast((r_start - 1) * gw);
+            var prev_stack: [512]u16 = undefined;
+            var cur_stack: [512]u16 = undefined;
+            const top_ptr = c.seam_buf + tid * 2 * gw;
+            const bot_ptr = top_ptr + gw;
+            c.strip_counts[tid] = processStrip2(
+                c.grid,
+                r_start,
+                r_end,
+                id_base,
+                c.parent,
+                c.area,
+                c.corners,
+                if (tid > 0) top_ptr else null,
+                if (tid + 1 < nw) bot_ptr else null,
+                &prev_stack,
+                &cur_stack,
+            );
+        }
+    }.work);
+
+    const parent = parent_buf.ptr;
+    const area = area_buf.ptr;
+    const corners = corners_buf.ptr;
+    const data = grid.data.ptr;
+    const stride = grid.stride;
+    const nw = actual_nw;
+
+    for (0..nw - 1) |s| {
+        const r_seam = 1 + ((s + 1) * h) / nw;
+        const cur_row = data + r_seam * stride + 1;
+        const up_row = cur_row - stride;
+        const bot_runs = seam_buf.ptr + (s * 2 + 1) * w;
+        const top_runs = seam_buf.ptr + (s + 1) * 2 * w;
+
+        var c_base: usize = 0;
+        while (c_base < w) : (c_base += 64) {
+            const rem = w - c_base;
+            const valid_mask: u64 = if (rem >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+            const eq = eqMask64(cur_row + c_base, up_row + c_base) & valid_mask;
+            if (eq == 0) continue;
+            const same_left = eqMask64(cur_row + c_base, cur_row + c_base - 1) & valid_mask;
+            const skip = (eq << 1) & eq & same_left;
+            var check = eq & ~skip;
+            while (check != 0) {
+                const j = @ctz(check);
+                check &= check - 1;
+                const col = c_base + j;
+                const r_top = findRoot(parent, top_runs[col]);
+                const r_bot = findRoot(parent, bot_runs[col]);
+                if (r_top != r_bot) {
+                    parent[r_bot] = r_top;
+                    area[r_top] += area[r_bot];
+                    corners[r_top] += corners[r_bot];
+                    area[r_bot] = 0;
+                }
+            }
+        }
+    }
+
     var total: u64 = 0;
-    for (area_buf[0..num_runs], corners_buf[0..num_runs]) |a, cn| {
-        total += @as(u64, a) * @as(u64, cn);
+    for (0..nw) |s| {
+        const r_start = 1 + (s * h) / nw;
+        const id_base: usize = (r_start - 1) * w;
+        const cnt: usize = strip_counts[s];
+        for (area_buf[id_base .. id_base + cnt], corners_buf[id_base .. id_base + cnt]) |a, cn| {
+            total += @as(u64, a) * @as(u64, cn);
+        }
     }
     return total;
 }

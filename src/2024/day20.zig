@@ -1,4 +1,5 @@
 const std = @import("std");
+const aozig = @import("aozig");
 
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
@@ -87,23 +88,70 @@ pub fn parse(input: []const u8) !T {
     };
 }
 
-fn solve1WithMinSave(p: T, min_save: i16) u64 {
-    const ms_u: usize = @intCast(min_save);
-    if (p.path_dg.len <= ms_u + 2) return 0;
-    const end = p.path_dg.len - ms_u - 2;
-    const pw_i: isize = @intCast(p.pw);
-    const dg = p.dist_grid.ptr;
+const PaddedCount = struct {
+    val: u64 align(64) = 0,
+};
+
+const Solve1Ctx = struct {
+    dg: [*]const i16,
+    path: []const u32,
+    pw_i: isize,
+    min_save: i16,
+    results: *[aozig.pool.max_workers]PaddedCount,
+};
+
+fn solve1Worker(ctx: Solve1Ctx, tid: usize, n_workers: usize) void {
+    const start = (ctx.path.len * tid) / n_workers;
+    const stop = (ctx.path.len * (tid + 1)) / n_workers;
+    const pw_i = ctx.pw_i;
+    const dg = ctx.dg;
     const offs = [8]isize{ 2, -2, 2 * pw_i, -2 * pw_i, pw_i + 1, pw_i - 1, -pw_i + 1, -pw_i - 1 };
 
     var count: u64 = 0;
-    for (p.path_dg[0..end], 0..) |pos, d| {
+    for (ctx.path[start..stop], start..) |pos, d| {
         const pos_i: isize = @intCast(pos);
-        const need: i16 = @as(i16, @intCast(d)) + min_save + 2;
+        const need: i16 = @as(i16, @intCast(d)) + ctx.min_save + 2;
         inline for (offs) |off| {
             if (dg[@intCast(pos_i + off)] >= need) count += 1;
         }
     }
-    return count;
+    ctx.results[tid].val = count;
+}
+
+fn solve1WithMinSave(p: T, min_save: i16) u64 {
+    const ms_u: usize = @intCast(min_save);
+    if (p.path_dg.len <= ms_u + 2) return 0;
+    const end = p.path_dg.len - ms_u - 2;
+    const path = p.path_dg[0..end];
+    const pw_i: isize = @intCast(p.pw);
+    const dg = p.dist_grid.ptr;
+
+    if (end < 256) {
+        const offs = [8]isize{ 2, -2, 2 * pw_i, -2 * pw_i, pw_i + 1, pw_i - 1, -pw_i + 1, -pw_i - 1 };
+        var count: u64 = 0;
+        for (path, 0..) |pos, d| {
+            const pos_i: isize = @intCast(pos);
+            const need: i16 = @as(i16, @intCast(d)) + min_save + 2;
+            inline for (offs) |off| {
+                if (dg[@intCast(pos_i + off)] >= need) count += 1;
+            }
+        }
+        return count;
+    }
+
+    var results: [aozig.pool.max_workers]PaddedCount = @splat(.{});
+    aozig.pool.runLimited(6, Solve1Ctx{
+        .dg = dg,
+        .path = path,
+        .pw_i = pw_i,
+        .min_save = min_save,
+        .results = &results,
+    }, solve1Worker);
+
+    var total: u64 = 0;
+    const nw = @min(@as(usize, 6), aozig.pool.workerCount());
+    for (0..nw) |tid| total += results[tid].val;
+    return total;
 }
 
 const V16 = @Vector(16, i16);
@@ -129,15 +177,8 @@ inline fn countChunk2(dg: [*]const i16, idx_up: usize, idx_dn: usize, dv: V16, t
     acc1.* +%= @as(VU16, @intFromBool(bd > thr));
 }
 
-fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
+fn solve2Range(dg: [*]const i16, path: []const u32, start: usize, stop: usize, pw_i: isize, comptime min_save: i16) u64 {
     @setEvalBranchQuota(20000);
-    const ms_u: usize = @intCast(min_save);
-    if (p.path_dg.len <= ms_u + 1) return 0;
-    const end = p.path_dg.len - ms_u - 1;
-    const path = p.path_dg[0..end];
-    const dg = p.dist_grid.ptr;
-    const pw_i: isize = @intCast(p.pw);
-
     var total: u64 = 0;
     const ones: V16 = @splat(1);
     const fours: V16 = @splat(4);
@@ -150,8 +191,8 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
         var a0: VU16 = @splat(0);
         var a1: VU16 = @splat(0);
         var a2: VU16 = @splat(0);
-        var dv: V16 = @splat(0);
-        for (path) |pos| {
+        var dv: V16 = @splat(@intCast(start));
+        for (path[start..stop]) |pos| {
             const idx = pos - 20;
             a0 +%= @as(VU16, @intFromBool(@as(V16, dg[idx..][0..16].*) > (dv +% tm0)));
             a1 +%= @as(VU16, @intFromBool(@as(V16, dg[idx + 16 ..][0..16].*) > (dv +% tm1)));
@@ -175,15 +216,15 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
         var acc2: VU16 = @splat(0);
         var acc3: VU16 = @splat(0);
 
-        var dv0: V16 = @splat(0);
-        var dv1: V16 = @splat(1);
-        var dv2: V16 = @splat(2);
-        var dv3: V16 = @splat(3);
+        var dv0: V16 = @splat(@intCast(start));
+        var dv1: V16 = @splat(@intCast(start + 1));
+        var dv2: V16 = @splat(@intCast(start + 2));
+        var dv3: V16 = @splat(@intCast(start + 3));
 
-        var i: usize = 0;
+        var i: usize = start;
         if (len <= 16) {
             const tm0 = comptime makeTm1(rx, @intCast(dy), 0, min_save);
-            while (i + 4 <= path.len) : (i += 4) {
+            while (i + 4 <= stop) : (i += 4) {
                 inline for (.{ .{ 0, &dv0, &acc0, &acc1 }, .{ 1, &dv1, &acc2, &acc3 }, .{ 2, &dv2, &acc0, &acc1 }, .{ 3, &dv3, &acc2, &acc3 } }) |cfg| {
                     const p_i: isize = @intCast(path[i + cfg[0]]);
                     const thr = cfg[1].* +% tm0;
@@ -192,7 +233,7 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
                     cfg[1].* +%= fours;
                 }
             }
-            while (i < path.len) : (i += 1) {
+            while (i < stop) : (i += 1) {
                 const p_i: isize = @intCast(path[i]);
                 const thr = dv0 +% tm0;
                 acc0 +%= @as(VU16, @intFromBool(@as(V16, dg[@intCast(p_i + off_up)..][0..16].*) > thr));
@@ -202,7 +243,7 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
         } else if (len <= 32) {
             const tm0 = comptime makeTm1(rx, @intCast(dy), 0, min_save);
             const tm1 = comptime makeTm1(rx, @intCast(dy), 16, min_save);
-            while (i + 2 <= path.len) : (i += 2) {
+            while (i + 2 <= stop) : (i += 2) {
                 inline for (.{ .{ 0, &dv0, &acc0, &acc1 }, .{ 1, &dv1, &acc2, &acc3 } }) |cfg| {
                     const p_i: isize = @intCast(path[i + cfg[0]]);
                     const iu: usize = @intCast(p_i + off_up);
@@ -217,7 +258,7 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
                 dv0 +%= @splat(2);
                 dv1 +%= @splat(2);
             }
-            while (i < path.len) : (i += 1) {
+            while (i < stop) : (i += 1) {
                 const p_i: isize = @intCast(path[i]);
                 const iu: usize = @intCast(p_i + off_up);
                 const id: usize = @intCast(p_i + off_dn);
@@ -233,19 +274,15 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
             const tm0 = comptime makeTm1(rx, @intCast(dy), 0, min_save);
             const tm1 = comptime makeTm1(rx, @intCast(dy), 16, min_save);
             const tm2 = comptime makeTm1(rx, @intCast(dy), 32, min_save);
-            while (i < path.len) : (i += 1) {
+            while (i < stop) : (i += 1) {
                 const p_i: isize = @intCast(path[i]);
                 const iu: usize = @intCast(p_i + off_up);
                 const id: usize = @intCast(p_i + off_dn);
-                const thr0 = dv0 +% tm0;
-                const thr1 = dv0 +% tm1;
                 const thr2 = dv0 +% tm2;
                 countChunk2(dg, iu, id, dv0, tm0, &acc0, &acc1);
                 countChunk2(dg, iu + 16, id + 16, dv0, tm1, &acc2, &acc3);
                 acc0 +%= @as(VU16, @intFromBool(@as(V16, dg[iu + 32 ..][0..16].*) > thr2));
                 acc1 +%= @as(VU16, @intFromBool(@as(V16, dg[id + 32 ..][0..16].*) > thr2));
-                _ = thr0;
-                _ = thr1;
                 dv0 +%= ones;
             }
         }
@@ -256,7 +293,7 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
     // dy = 20 and -20
     {
         const off20 = 20 * pw_i;
-        for (path, 0..) |pos, d| {
+        for (path[start..stop], start..) |pos, d| {
             const p_i: isize = @intCast(pos);
             const need: i16 = @as(i16, @intCast(d)) + min_save + 19;
             if (dg[@intCast(p_i - off20)] > need) total += 1;
@@ -264,6 +301,59 @@ fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
         }
     }
 
+    return total;
+}
+
+const Solve2Ctx = struct {
+    dg: [*]const i16,
+    path: []const u32,
+    pw_i: isize,
+    next_idx: *std.atomic.Value(usize),
+    results: *[aozig.pool.max_workers]PaddedCount,
+};
+
+fn solve2Worker(comptime min_save: i16) fn (Solve2Ctx, usize, usize) void {
+    return struct {
+        fn run(ctx: Solve2Ctx, tid: usize, _: usize) void {
+            var local: u64 = 0;
+            const n = ctx.path.len;
+            const chunk: usize = 256;
+            while (true) {
+                const start = ctx.next_idx.fetchAdd(chunk, .monotonic);
+                if (start >= n) break;
+                const stop = @min(start + chunk, n);
+                local += solve2Range(ctx.dg, ctx.path, start, stop, ctx.pw_i, min_save);
+            }
+            ctx.results[tid].val = local;
+        }
+    }.run;
+}
+
+fn solve2WithMinSave(p: T, comptime min_save: i16) u64 {
+    const ms_u: usize = @intCast(min_save);
+    if (p.path_dg.len <= ms_u + 1) return 0;
+    const end = p.path_dg.len - ms_u - 1;
+    const path = p.path_dg[0..end];
+    const dg = p.dist_grid.ptr;
+    const pw_i: isize = @intCast(p.pw);
+
+    if (end < 256) {
+        return solve2Range(dg, path, 0, path.len, pw_i, min_save);
+    }
+
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    var results: [aozig.pool.max_workers]PaddedCount = @splat(.{});
+    aozig.pool.runLimited(14, Solve2Ctx{
+        .dg = dg,
+        .path = path,
+        .pw_i = pw_i,
+        .next_idx = &next_idx,
+        .results = &results,
+    }, solve2Worker(min_save));
+
+    var total: u64 = 0;
+    const nw = @min(@as(usize, 14), aozig.pool.workerCount());
+    for (0..nw) |tid| total += results[tid].val;
     return total;
 }
 
