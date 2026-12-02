@@ -28,7 +28,8 @@ const Region = struct {
 
 const Puzzle = struct {
     n_shapes: u8,
-    shapes: [max_shapes]Shape,
+    shape_bits: [max_shapes]u9,
+    shape_area: [max_shapes]u8,
     regions: []Region,
 };
 
@@ -124,7 +125,8 @@ fn parseUint(input: []const u8, idx: *usize) u16 {
 }
 
 pub fn parse(input: []const u8) !T {
-    var shapes: [max_shapes]Shape = undefined;
+    var shape_bits: [max_shapes]u9 = @splat(0);
+    var shape_area: [max_shapes]u8 = @splat(0);
     var n_shapes: u8 = 0;
     var regions: std.ArrayList(Region) = .empty;
 
@@ -135,7 +137,6 @@ pub fn parse(input: []const u8) !T {
 
         const first = parseUint(input, &i);
         if (i < input.len and input[i] == ':') {
-            // Shape block: index followed by 3 lines of 3 chars.
             i += 1;
             while (i < input.len and (input[i] == '\r' or input[i] == '\n')) : (i += 1) {}
             var bits: u9 = 0;
@@ -148,7 +149,8 @@ pub fn parse(input: []const u8) !T {
                 }
                 while (i < input.len and (input[i] == '\r' or input[i] == '\n')) : (i += 1) {}
             }
-            shapes[first] = buildShape(bits);
+            shape_bits[first] = bits;
+            shape_area[first] = @popCount(bits);
             if (first + 1 > n_shapes) n_shapes = @intCast(first + 1);
         } else if (i < input.len and input[i] == 'x') {
             i += 1;
@@ -170,7 +172,8 @@ pub fn parse(input: []const u8) !T {
 
     return .{
         .n_shapes = n_shapes,
-        .shapes = shapes,
+        .shape_bits = shape_bits,
+        .shape_area = shape_area,
         .regions = try regions.toOwnedSlice(alloc),
     };
 }
@@ -246,28 +249,34 @@ fn packDfs(
     return false;
 }
 
-fn canFit(p: Puzzle, reg: Region) !bool {
+fn canFit(p: Puzzle, reg: Region, shapes_cache: *?[max_shapes]Shape) !bool {
     var need_area: usize = 0;
     var total_pieces: usize = 0;
     for (0..p.n_shapes) |s| {
         const cnt: usize = reg.counts[s];
         total_pieces += cnt;
-        need_area += cnt * p.shapes[s].area;
+        need_area += cnt * p.shape_area[s];
     }
     const grid_area: usize = @as(usize, reg.w) * @as(usize, reg.h);
     if (need_area > grid_area) return false;
     if (total_pieces <= @as(usize, reg.w / 3) * @as(usize, reg.h / 3)) return true;
 
+    if (shapes_cache.* == null) {
+        var built: [max_shapes]Shape = undefined;
+        for (0..p.n_shapes) |s| built[s] = buildShape(p.shape_bits[s]);
+        shapes_cache.* = built;
+    }
     const grid = try alloc.alloc(u64, reg.h);
     @memset(grid, 0);
     var rem = reg.counts;
-    return packDfs(&p.shapes, p.n_shapes, reg.w, reg.h, grid, &rem, total_pieces, 0, grid_area - need_area);
+    return packDfs(&shapes_cache.*.?, p.n_shapes, reg.w, reg.h, grid, &rem, total_pieces, 0, grid_area - need_area);
 }
 
 pub fn solve1(p: T) !usize {
+    var shapes_cache: ?[max_shapes]Shape = null;
     var fit: usize = 0;
     for (p.regions) |reg| {
-        if (try canFit(p, reg)) fit += 1;
+        if (try canFit(p, reg, &shapes_cache)) fit += 1;
     }
     return fit;
 }

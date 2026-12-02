@@ -11,59 +11,106 @@ const Input = struct {
 
 const T = Input;
 
+inline fn parseUsize(input: []const u8, i: *usize) usize {
+    var v: usize = 0;
+    while (i.* < input.len) {
+        const d = input[i.*] -% '0';
+        if (d > 9) break;
+        v = v * 10 + d;
+        i.* += 1;
+    }
+    return v;
+}
+
 pub fn parse(input: []const u8) !T {
-    var lines = std.mem.splitScalar(u8, input, '\n');
-    var ranges: std.array_list.Aligned(Range, null) = .empty;
-    while (lines.next()) |line| {
-        if (line.len == 0) break;
-        try ranges.append(alloc, try Range.parse(line, '-'));
+    var ranges: std.ArrayList(Range) = .empty;
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == '\n') {
+            i += 1;
+            break;
+        }
+        if (input[i] == '\r') {
+            i += 1;
+            continue;
+        }
+        const start = parseUsize(input, &i);
+        if (i >= input.len or input[i] != '-') return error.InvalidInput;
+        i += 1;
+        const end = parseUsize(input, &i);
+        if (i < input.len and input[i] == '\r') i += 1;
+        if (i < input.len and input[i] == '\n') i += 1;
+        try ranges.append(alloc, .{ .start = start, .end = end });
     }
 
-    var availables: std.array_list.Aligned(usize, null) = .empty;
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        try availables.append(alloc, try std.fmt.parseInt(usize, line, 10));
+    var available: std.ArrayList(usize) = .empty;
+    while (i < input.len) {
+        if (input[i] == '\n' or input[i] == '\r') {
+            i += 1;
+            continue;
+        }
+        try available.append(alloc, parseUsize(input, &i));
+        if (i < input.len and input[i] == '\r') i += 1;
+        if (i < input.len and input[i] == '\n') i += 1;
+    }
+
+    // Sort and merge ranges once so solve1 can binary search and solve2 is a linear sum.
+    const items = ranges.items;
+    std.mem.sortUnstable(Range, items, {}, struct {
+        fn less(_: void, a: Range, b: Range) bool {
+            return a.start < b.start;
+        }
+    }.less);
+
+    var merged_len: usize = 0;
+    if (items.len > 0) {
+        var cur = items[0];
+        for (items[1..]) |next| {
+            if (next.start <= cur.end + 1) {
+                if (next.end > cur.end) cur.end = next.end;
+            } else {
+                items[merged_len] = cur;
+                merged_len += 1;
+                cur = next;
+            }
+        }
+        items[merged_len] = cur;
+        merged_len += 1;
     }
 
     return .{
-        .ranges = try ranges.toOwnedSlice(alloc),
-        .available = try availables.toOwnedSlice(alloc),
+        .ranges = items[0..merged_len],
+        .available = try available.toOwnedSlice(alloc),
     };
 }
 
 pub fn solve1(input: T) !usize {
+    const ranges = input.ranges;
     var res: usize = 0;
     for (input.available) |a| {
-        for (input.ranges) |r| {
-            if (r.contains(a)) {
-                res += 1;
-                break;
+        // Binary search for the first range with end >= a.
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ranges[mid].end < a) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
+        }
+        if (lo < ranges.len and a >= ranges[lo].start) {
+            res += 1;
         }
     }
     return res;
 }
 
 pub fn solve2(input: T) !u64 {
-    const items = input.ranges;
-    std.sort.heap(Range, items, {}, struct {
-        fn less(_: void, a: Range, b: Range) bool {
-            if (a.start == b.start) return a.end < b.end;
-            return a.start < b.start;
-        }
-    }.less);
-
     var res: u64 = 0;
-    var current = items[0];
-    for (items[1..]) |next| {
-        if (current.merge(next)) |merged| {
-            current = merged;
-        } else {
-            res += current.len();
-            current = next;
-        }
+    for (input.ranges) |r| {
+        res += r.len();
     }
-    res += current.len();
     return res;
 }
 

@@ -3,122 +3,90 @@ const aozig = @import("aozig");
 
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
-const Ops = enum { Plus, Times };
-
-const Elem = union(enum) {
-    ops: Ops,
-    value: usize,
-
-    const Tag = std.meta.Tag(Elem);
-
-    fn parse(input: []const u8) !Elem {
-        if (input[0] == '*' or input[0] == '+') {
-            return Elem{
-                .ops = if (input[0] == '+') .Plus else .Times,
-            };
-        } else {
-            return Elem{
-                .value = try std.fmt.parseInt(usize, input, 10),
-            };
-        }
-    }
-};
-
-const T = [][]Elem;
+const T = [][]const u8;
 
 pub fn parse(input: []const u8) !T {
-    var res: std.array_list.Aligned([]Elem, null) = .empty;
-    var lines = std.mem.tokenizeAny(u8, input, "\n");
-    while (lines.next()) |line| {
-        var parsed_line: std.array_list.Aligned(Elem, null) = .empty;
-        var split = std.mem.tokenizeAny(u8, line, " ");
-        while (split.next()) |v| {
-            try parsed_line.append(alloc, try Elem.parse(v));
+    var rows: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    for (input, 0..) |c, i| {
+        if (c == '\n') {
+            if (i > start) try rows.append(alloc, input[start..i]);
+            start = i + 1;
         }
-        try res.append(alloc, try parsed_line.toOwnedSlice(alloc));
     }
-    return try res.toOwnedSlice(alloc);
+    if (start < input.len) try rows.append(alloc, input[start..]);
+    return rows.toOwnedSlice(alloc);
 }
 
 pub fn solve1(input: T) !usize {
-    const height = input.len;
+    const n_num_rows = input.len - 1;
+    const ops_line = input[n_num_rows];
+    var pos: [16]usize = @splat(0);
     var res: usize = 0;
 
-    const ops = input[height - 1];
-
-    var i: usize = 0;
-    while (i < ops.len) : (i += 1) {
-        const op = ops[i];
-        switch (op.ops) {
-            .Plus => {
-                for (input[0 .. height - 1]) |line| res += line[i].value;
-            },
-            .Times => {
-                var tmp: usize = 1;
-                for (input[0 .. height - 1]) |line| tmp *= line[i].value;
-                res += tmp;
-            },
+    for (ops_line) |op| {
+        if (op != '+' and op != '*') continue;
+        var acc: usize = if (op == '+') 0 else 1;
+        for (0..n_num_rows) |r| {
+            const line = input[r];
+            var p = pos[r];
+            while (p < line.len and line[p] == ' ') : (p += 1) {}
+            var v: usize = 0;
+            while (p < line.len) {
+                const d = line[p] -% '0';
+                if (d > 9) break;
+                v = v * 10 + d;
+                p += 1;
+            }
+            pos[r] = p;
+            if (op == '+') {
+                acc += v;
+            } else {
+                acc *= v;
+            }
         }
+        res += acc;
     }
 
     return res;
 }
 
-const T2 = [][]const u8;
-
-pub fn parse2(input: []const u8) !T2 {
-    var it = std.mem.splitScalar(u8, input, '\n');
-    var rows: std.array_list.Aligned([]const u8, null) = .empty;
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        try rows.append(alloc, line);
-    }
-
-    return try rows.toOwnedSlice(alloc);
-}
-
-pub fn solve2(input: T2) !usize {
-    var res: usize = 0;
-
-    const ops_line = input[input.len - 1];
+pub fn solve2(input: T) !usize {
+    const n_num_rows = input.len - 1;
+    const ops_line = input[n_num_rows];
 
     var width: usize = 0;
     for (input) |line| {
-        width = @max(width, line.len);
+        if (line.len > width) width = line.len;
     }
 
-    var values: std.array_list.Aligned(usize, null) = .empty;
+    var res: usize = 0;
+    var sum: usize = 0;
+    var prod: usize = 1;
 
     var col = width;
     while (col > 0) {
         col -= 1;
         var value: usize = 0;
         var has_digit = false;
-        for (input[0 .. input.len - 1]) |line| {
-            if (col >= line.len) continue;
-            const c = line[col];
-            if (std.ascii.isDigit(c)) {
-                has_digit = true;
-                value = value * 10 + @as(usize, c - '0');
+        for (input[0..n_num_rows]) |line| {
+            if (col < line.len) {
+                const d = line[col] -% '0';
+                if (d <= 9) {
+                    has_digit = true;
+                    value = value * 10 + d;
+                }
             }
         }
         if (has_digit) {
-            try values.append(alloc, value);
+            sum += value;
+            prod *= value;
         }
 
         if (col < ops_line.len and ops_line[col] != ' ') {
-            switch (ops_line[col]) {
-                '+' => {
-                    for (values.items) |v| res += v;
-                },
-                '*' => {
-                    var tmp: usize = 1;
-                    for (values.items) |v| tmp *= v;
-                    res += tmp;
-                },
-                else => unreachable,
-            }
-            values.clearRetainingCapacity();
+            res += if (ops_line[col] == '+') sum else prod;
+            sum = 0;
+            prod = 1;
         }
     }
 
@@ -133,7 +101,6 @@ test "example" {
         \\*   +   *   +
     ;
     const parsed = try parse(input);
-    const parsed2 = try parse2(input);
     try std.testing.expectEqual(@as(usize, 4277556), try solve1(parsed));
-    try std.testing.expectEqual(@as(usize, 3263827), try solve2(parsed2));
+    try std.testing.expectEqual(@as(usize, 3263827), try solve2(parsed));
 }

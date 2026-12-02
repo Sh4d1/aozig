@@ -4,7 +4,7 @@ const aozig = @import("aozig");
 pub var alloc: std.mem.Allocator = std.heap.page_allocator;
 
 const max_lights = 16;
-const max_btns = 16;
+const max_btns = 15; // +1 for RHS fits in 16-lane SIMD vector
 
 const Machine = struct {
     target: u16,
@@ -20,7 +20,7 @@ pub fn parse(input: []const u8) !T {
     var list: std.ArrayList(Machine) = .empty;
     var i: usize = 0;
     while (i < input.len) {
-        while (i < input.len and (input[i] == '\n' or input[i] == '\r' or input[i] == ' ')) : (i += 1) {}
+        while (i < input.len and input[i] <= ' ') : (i += 1) {}
         if (i >= input.len) break;
 
         if (input[i] != '[') return error.InvalidInput;
@@ -79,60 +79,73 @@ pub fn parse(input: []const u8) !T {
     return list.toOwnedSlice(alloc);
 }
 
+const Col16 = @Vector(16, u16);
+
 fn solveMachine1(m: Machine) usize {
     const rows = m.n_lights;
     const cols = m.n_btns;
-    var mat: [max_lights]u32 = @splat(0);
+    // Pack each row into u16: bits 0..cols-1 are buttons, bit cols is target.
+    var mat_arr: [16]u16 = @splat(0);
     for (0..cols) |c| {
         var mask = m.btns[c];
-        const cbit = @as(u32, 1) << @intCast(c);
+        const cbit = @as(u16, 1) << @intCast(c);
         while (mask != 0) : (mask &= mask - 1) {
-            mat[@ctz(mask)] |= cbit;
+            mat_arr[@ctz(mask)] |= cbit;
         }
     }
     {
         var t = m.target;
-        const rhs_bit = @as(u32, 1) << @intCast(cols);
+        const rhs_bit = @as(u16, 1) << @intCast(cols);
         while (t != 0) : (t &= t - 1) {
-            mat[@ctz(t)] |= rhs_bit;
+            mat_arr[@ctz(t)] |= rhs_bit;
         }
     }
 
+    var mat: Col16 = mat_arr;
+    const zero_v: Col16 = @splat(0);
     var piv_col: [max_lights]u8 = undefined;
     var is_piv: u16 = 0;
     var rank: usize = 0;
+
     for (0..cols) |c| {
-        const cbit = @as(u32, 1) << @intCast(c);
-        var p = rank;
-        while (p < rows and (mat[p] & cbit) == 0) : (p += 1) {}
-        if (p == rows) continue;
-        std.mem.swap(u32, &mat[rank], &mat[p]);
-        const prow = mat[rank];
-        for (0..rank) |r| {
-            if ((mat[r] & cbit) != 0) mat[r] ^= prow;
+        const cbit = @as(u16, 1) << @intCast(c);
+        const cbit_v: Col16 = @splat(cbit);
+        const hit_mask: u16 = @bitCast((mat & cbit_v) != zero_v);
+        const avail = hit_mask & (@as(u16, 0xffff) << @intCast(rank)) & ((@as(u16, 1) << @intCast(rows)) - 1);
+        if (avail == 0) continue;
+        const p: usize = @ctz(avail);
+        var arr: [16]u16 = mat;
+        if (p != rank) {
+            std.mem.swap(u16, &arr[rank], &arr[p]);
+            mat = arr;
         }
-        for (rank + 1..rows) |r| {
-            if ((mat[r] & cbit) != 0) mat[r] ^= prow;
-        }
+        const prow = arr[rank];
+        const hit = (mat & cbit_v) != zero_v;
+        mat ^= @select(u16, hit, @as(Col16, @splat(prow)), zero_v);
+        arr = mat;
+        arr[rank] = prow;
+        mat = arr;
         piv_col[rank] = @intCast(c);
-        is_piv |= @as(u16, 1) << @intCast(c);
+        is_piv |= cbit;
         rank += 1;
     }
 
-    const rhs_bit = @as(u32, 1) << @intCast(cols);
+    mat_arr = mat;
+    const rhs_bit = @as(u16, 1) << @intCast(cols);
     var base: u16 = 0;
     for (0..rank) |r| {
-        if ((mat[r] & rhs_bit) != 0) base |= @as(u16, 1) << @intCast(piv_col[r]);
+        if ((mat_arr[r] & rhs_bit) != 0) base |= @as(u16, 1) << @intCast(piv_col[r]);
     }
 
     var basis: [max_btns]u16 = undefined;
     var n_free: usize = 0;
-    for (0..cols) |c| {
-        if ((is_piv & (@as(u16, 1) << @intCast(c))) != 0) continue;
-        var v: u16 = @as(u16, 1) << @intCast(c);
-        const cbit = @as(u32, 1) << @intCast(c);
+    var free_bits = ((@as(u16, 1) << @intCast(cols)) - 1) & ~is_piv;
+    while (free_bits != 0) : (free_bits &= free_bits - 1) {
+        const c: u4 = @intCast(@ctz(free_bits));
+        const cbit = @as(u16, 1) << c;
+        var v: u16 = cbit;
         for (0..rank) |r| {
-            if ((mat[r] & cbit) != 0) v |= @as(u16, 1) << @intCast(piv_col[r]);
+            if ((mat_arr[r] & cbit) != 0) v |= @as(u16, 1) << @intCast(piv_col[r]);
         }
         basis[n_free] = v;
         n_free += 1;
@@ -155,7 +168,9 @@ pub fn solve1(input: T) !usize {
     return total;
 }
 
-fn gcdU32(a_in: u32, b_in: u32) u32 {
+const Row16 = @Vector(16, i32);
+
+fn gcdU64(a_in: u64, b_in: u64) u64 {
     var a = a_in;
     var b = b_in;
     while (b != 0) {
@@ -166,73 +181,113 @@ fn gcdU32(a_in: u32, b_in: u32) u32 {
     return a;
 }
 
-fn reduceRow(row: []i32) void {
-    var g: u32 = 0;
-    for (row) |v| {
+fn reduceRow(row: *Row16, len: usize) void {
+    const arr: [16]i32 = row.*;
+    var g: u64 = 0;
+    for (arr[0..len]) |v| {
         if (v != 0) {
-            g = gcdU32(g, @abs(v));
+            g = gcdU64(g, @abs(v));
             if (g == 1) return;
         }
     }
     if (g > 1) {
         const gi: i32 = @intCast(g);
-        for (row) |*v| v.* = @divExact(v.*, gi);
+        row.* = @divExact(row.*, @as(Row16, @splat(gi)));
     }
 }
+
+const Level = struct {
+    n_pos: u8,
+    n_neg: u8,
+    n_zero: u8,
+    pos_r: [max_lights]u8,
+    neg_r: [max_lights]u8,
+    zero_r: [max_lights]u8,
+    coef_col: Row16,
+    max_add: [max_lights]i32,
+};
 
 const System = struct {
     rank: usize,
     n_free: usize,
     denom: [max_lights]i32,
-    coef: [max_lights][max_btns]i32,
-    max_add: [max_lights][max_btns]i32,
+    levels: [max_btns]Level,
     free_ub: [max_btns]i32,
-    last_slope_neg: bool,
-    all_unit_denom: bool,
-    best: i32,
+    obj_l: i64,
+    obj_slope: [max_btns]i64,
+    min_obj_rem: [max_btns]i64,
+    n_nonunit: u8,
+    nonunit_r: [max_lights]u8,
+    best: i64,
 
-    fn search(self: *System, idx: usize, cur_free_sum: i32, rem: *[max_lights]i32) void {
+    fn search(self: *System, idx: usize, cur_obj: i64, rem: Row16) void {
+        const lv = &self.levels[idx];
+        const rem_arr: [16]i32 = rem;
+        const coef_arr: [16]i32 = lv.coef_col;
+        const slope = self.obj_slope[idx];
+
         if (idx + 1 == self.n_free) {
             var lo: i32 = 0;
             var hi: i32 = self.free_ub[idx];
-            for (0..self.rank) |r| {
-                const c = self.coef[r][idx];
-                const rv = rem[r];
-                if (c > 0) {
-                    if (rv < 0) return;
-                    hi = @min(hi, if (c == 1) rv else @divTrunc(rv, c));
-                } else if (c < 0) {
-                    if (rv < 0) {
-                        const need = if (c == -1) -rv else @divTrunc(-rv + (-c) - 1, -c);
-                        lo = @max(lo, need);
+
+            if (self.best < std.math.maxInt(i64)) {
+                const rhs_o = (self.best - 1) * self.obj_l - cur_obj;
+                if (slope > 0) {
+                    if (rhs_o < 0) return;
+                    const cap = @divTrunc(rhs_o, slope);
+                    if (cap < hi) hi = @intCast(cap);
+                } else if (slope < 0) {
+                    if (rhs_o < 0) {
+                        const need = @divTrunc(-rhs_o + (-slope) - 1, -slope);
+                        if (need > lo) {
+                            if (need > hi) return;
+                            lo = @intCast(need);
+                        }
                     }
-                } else {
-                    if (rv < 0) return;
-                    const d = self.denom[r];
-                    if (d != 1 and @rem(rv, d) != 0) return;
+                } else if (rhs_o < 0) {
+                    return;
                 }
                 if (lo > hi) return;
             }
 
-            if (self.all_unit_denom) {
-                const x = if (self.last_slope_neg) hi else lo;
-                var total = cur_free_sum + x;
-                for (0..self.rank) |r| {
-                    total += rem[r] - self.coef[r][idx] * x;
+            for (lv.zero_r[0..lv.n_zero]) |r| {
+                const rv = rem_arr[r];
+                if (rv < 0) return;
+                const d = self.denom[r];
+                if (d != 1 and @rem(rv, d) != 0) return;
+            }
+            for (lv.pos_r[0..lv.n_pos]) |r| {
+                const rv = rem_arr[r];
+                if (rv < 0) return;
+                const c = coef_arr[r];
+                hi = @min(hi, if (c == 1) rv else @divTrunc(rv, c));
+                if (lo > hi) return;
+            }
+            for (lv.neg_r[0..lv.n_neg]) |r| {
+                const rv = rem_arr[r];
+                if (rv < 0) {
+                    const c = -coef_arr[r];
+                    lo = @max(lo, if (c == 1) -rv else @divTrunc(-rv + c - 1, c));
+                    if (lo > hi) return;
                 }
-                if (total < self.best) self.best = total;
+            }
+
+            if (self.n_nonunit == 0) {
+                const x: i64 = if (slope < 0) hi else lo;
+                const val = @divExact(cur_obj + slope * x, self.obj_l);
+                if (val < self.best) self.best = val;
                 return;
             }
 
-            if (self.last_slope_neg) {
+            if (slope < 0) {
                 var x = hi;
                 while (x >= lo) : (x -= 1) {
-                    if (self.checkLeaf(x, cur_free_sum, rem)) return;
+                    if (self.checkLeaf(x, cur_obj, &rem_arr, &coef_arr)) return;
                 }
             } else {
                 var x = lo;
                 while (x <= hi) : (x += 1) {
-                    if (self.checkLeaf(x, cur_free_sum, rem)) return;
+                    if (self.checkLeaf(x, cur_obj, &rem_arr, &coef_arr)) return;
                 }
             }
             return;
@@ -240,48 +295,51 @@ const System = struct {
 
         var lo: i32 = 0;
         var hi: i32 = self.free_ub[idx];
-        for (0..self.rank) |r| {
-            const c = self.coef[r][idx];
-            const bound = rem[r] + self.max_add[r][idx];
-            if (c > 0) {
-                if (bound < 0) return;
-                hi = @min(hi, if (c == 1) bound else @divTrunc(bound, c));
-            } else if (c < 0) {
-                if (bound < 0) {
-                    const need = if (c == -1) -bound else @divTrunc(-bound + (-c) - 1, -c);
-                    lo = @max(lo, need);
-                }
-            } else {
-                if (bound < 0) return;
-            }
+        for (lv.zero_r[0..lv.n_zero]) |r| {
+            if (rem_arr[r] + lv.max_add[r] < 0) return;
+        }
+        for (lv.pos_r[0..lv.n_pos]) |r| {
+            const b = rem_arr[r] + lv.max_add[r];
+            if (b < 0) return;
+            const c = coef_arr[r];
+            hi = @min(hi, if (c == 1) b else @divTrunc(b, c));
             if (lo > hi) return;
         }
-
-        var next_rem: [max_lights]i32 = undefined;
-        var x = lo;
-        while (x <= hi) : (x += 1) {
-            if (cur_free_sum + x >= self.best) break;
-            for (0..self.rank) |r| {
-                next_rem[r] = rem[r] - self.coef[r][idx] * x;
+        for (lv.neg_r[0..lv.n_neg]) |r| {
+            const b = rem_arr[r] + lv.max_add[r];
+            if (b < 0) {
+                const c = -coef_arr[r];
+                lo = @max(lo, if (c == 1) -b else @divTrunc(-b + c - 1, c));
+                if (lo > hi) return;
             }
-            self.search(idx + 1, cur_free_sum + x, &next_rem);
+        }
+
+        if (slope < 0) {
+            var x = hi;
+            while (x >= lo) : (x -= 1) {
+                const next_obj = cur_obj + slope * @as(i64, x);
+                if (self.best < std.math.maxInt(i64) and next_obj + self.min_obj_rem[idx] > (self.best - 1) * self.obj_l) break;
+                const next_rem = rem - lv.coef_col * @as(Row16, @splat(x));
+                self.search(idx + 1, next_obj, next_rem);
+            }
+        } else {
+            var x = lo;
+            while (x <= hi) : (x += 1) {
+                const next_obj = cur_obj + slope * @as(i64, x);
+                if (self.best < std.math.maxInt(i64) and next_obj + self.min_obj_rem[idx] > (self.best - 1) * self.obj_l) break;
+                const next_rem = rem - lv.coef_col * @as(Row16, @splat(x));
+                self.search(idx + 1, next_obj, next_rem);
+            }
         }
     }
 
-    fn checkLeaf(self: *System, x: i32, cur_free_sum: i32, rem: *const [max_lights]i32) bool {
-        var total = cur_free_sum + x;
-        const last = self.n_free - 1;
-        for (0..self.rank) |r| {
-            const num = rem[r] - self.coef[r][last] * x;
-            const d = self.denom[r];
-            if (d == 1) {
-                total += num;
-            } else {
-                if (@rem(num, d) != 0) return false;
-                total += @divExact(num, d);
-            }
+    inline fn checkLeaf(self: *System, x: i32, cur_obj: i64, rem_arr: *const [16]i32, coef_arr: *const [16]i32) bool {
+        for (self.nonunit_r[0..self.n_nonunit]) |r| {
+            const num = rem_arr[r] - coef_arr[r] * x;
+            if (@rem(num, self.denom[r]) != 0) return false;
         }
-        if (total < self.best) self.best = total;
+        const val = @divExact(cur_obj + self.obj_slope[self.n_free - 1] * @as(i64, x), self.obj_l);
+        if (val < self.best) self.best = val;
         return true;
     }
 };
@@ -289,23 +347,35 @@ const System = struct {
 fn solveMachine2(m: Machine) usize {
     const rows = m.n_lights;
     const cols = m.n_btns;
-    var mat: [max_lights][max_btns + 1]i32 = undefined;
-    for (0..rows) |r| {
-        const bit = @as(u16, 1) << @intCast(r);
-        for (0..cols) |c| {
-            mat[r][c] = if ((m.btns[c] & bit) != 0) 1 else 0;
-        }
-        mat[r][cols] = m.jolts[r];
-    }
 
     var ub: [max_btns]i32 = undefined;
+    var order: [max_btns]u8 = undefined;
     for (0..cols) |c| {
+        order[c] = @intCast(c);
         var limit: i32 = std.math.maxInt(i32);
         var mask = m.btns[c];
         while (mask != 0) : (mask &= mask - 1) {
             limit = @min(limit, @as(i32, m.jolts[@ctz(mask)]));
         }
         ub[c] = if (limit == std.math.maxInt(i32)) 0 else limit;
+    }
+    // Pivot on largest-ub buttons first so free variables get the smallest upper bounds.
+    for (0..cols) |i| {
+        var best_j = i;
+        for (i + 1..cols) |j| {
+            if (ub[order[j]] > ub[order[best_j]]) best_j = j;
+        }
+        std.mem.swap(u8, &order[i], &order[best_j]);
+    }
+
+    var mat: [max_lights][16]i32 align(64) = undefined;
+    for (0..rows) |r| {
+        mat[r] = @splat(0);
+        const bit = @as(u16, 1) << @intCast(r);
+        for (0..cols) |c| {
+            if ((m.btns[order[c]] & bit) != 0) mat[r][c] = 1;
+        }
+        mat[r][cols] = m.jolts[r];
     }
 
     var piv_col: [max_lights]u8 = undefined;
@@ -324,33 +394,39 @@ fn solveMachine2(m: Machine) usize {
             }
         }
         const pr = p orelse continue;
-        if (pr != rank) std.mem.swap([max_btns + 1]i32, &mat[rank], &mat[pr]);
+        if (pr != rank) std.mem.swap([16]i32, &mat[rank], &mat[pr]);
+        var prow: Row16 = mat[rank];
         if (mat[rank][c] < 0) {
-            for (0..cols + 1) |k| mat[rank][k] = -mat[rank][k];
+            prow = -prow;
+            mat[rank] = prow;
         }
-        if (mat[rank][c] > 1) reduceRow(mat[rank][0 .. cols + 1]);
+        if (mat[rank][c] > 1) {
+            reduceRow(&prow, cols + 1);
+            mat[rank] = prow;
+        }
         const piv = mat[rank][c];
 
         for (0..rows) |r| {
-            if (r == rank or mat[r][c] == 0) continue;
+            if (r == rank) continue;
+            const b = mat[r][c];
+            if (b == 0) continue;
+            var rv: Row16 = mat[r];
             if (piv == 1) {
-                const b = mat[r][c];
                 if (b == 1) {
-                    for (0..cols + 1) |k| mat[r][k] -= mat[rank][k];
+                    rv -= prow;
                 } else if (b == -1) {
-                    for (0..cols + 1) |k| mat[r][k] += mat[rank][k];
+                    rv += prow;
                 } else {
-                    for (0..cols + 1) |k| mat[r][k] -= mat[rank][k] * b;
+                    rv -= prow * @as(Row16, @splat(b));
                 }
             } else {
-                const g: i32 = @intCast(gcdU32(@abs(piv), @abs(mat[r][c])));
+                const g: i32 = @intCast(gcdU64(@abs(piv), @abs(b)));
                 const a = @divExact(piv, g);
-                const b = @divExact(mat[r][c], g);
-                for (0..cols + 1) |k| {
-                    mat[r][k] = mat[r][k] * a - mat[rank][k] * b;
-                }
-                reduceRow(mat[r][0 .. cols + 1]);
+                const bs = @divExact(b, g);
+                rv = rv * @as(Row16, @splat(a)) - prow * @as(Row16, @splat(bs));
+                reduceRow(&rv, cols + 1);
             }
+            mat[r] = rv;
         }
         piv_col[rank] = @intCast(c);
         is_piv |= @as(u16, 1) << @intCast(c);
@@ -375,11 +451,11 @@ fn solveMachine2(m: Machine) usize {
         return @intCast(sum);
     }
 
-    // Order free variables by increasing upper bound to minimize outer loops.
+    // Order free variables by increasing upper bound.
     for (0..n_free) |i| {
         var best_j = i;
         for (i + 1..n_free) |j| {
-            if (ub[free_cols[j]] < ub[free_cols[best_j]]) best_j = j;
+            if (ub[order[free_cols[j]]] < ub[order[free_cols[best_j]]]) best_j = j;
         }
         std.mem.swap(u8, &free_cols[i], &free_cols[best_j]);
     }
@@ -388,52 +464,93 @@ fn solveMachine2(m: Machine) usize {
         .rank = rank,
         .n_free = n_free,
         .denom = undefined,
-        .coef = undefined,
-        .max_add = undefined,
+        .levels = undefined,
         .free_ub = undefined,
-        .last_slope_neg = false,
-        .all_unit_denom = true,
-        .best = std.math.maxInt(i32),
+        .obj_l = 1,
+        .obj_slope = undefined,
+        .min_obj_rem = undefined,
+        .n_nonunit = 0,
+        .nonunit_r = undefined,
+        .best = std.math.maxInt(i64),
     };
 
-    for (0..n_free) |f| sys.free_ub[f] = ub[free_cols[f]];
+    for (0..n_free) |f| sys.free_ub[f] = ub[order[free_cols[f]]];
 
-    var rem: [max_lights]i32 = undefined;
+    var rem_arr: [16]i32 = @splat(0);
+    var obj_l: u64 = 1;
     for (0..rank) |r| {
-        if (mat[r][piv_col[r]] > 1) reduceRow(mat[r][0 .. cols + 1]);
+        if (mat[r][piv_col[r]] > 1) {
+            var rv: Row16 = mat[r];
+            reduceRow(&rv, cols + 1);
+            mat[r] = rv;
+        }
         const d = mat[r][piv_col[r]];
         sys.denom[r] = d;
-        if (d != 1) sys.all_unit_denom = false;
-        rem[r] = mat[r][cols];
-        for (0..n_free) |f| {
-            sys.coef[r][f] = mat[r][free_cols[f]];
+        rem_arr[r] = mat[r][cols];
+        if (d != 1) {
+            sys.nonunit_r[sys.n_nonunit] = @intCast(r);
+            sys.n_nonunit += 1;
+            const du: u64 = @intCast(d);
+            obj_l = (obj_l / gcdU64(obj_l, du)) * du;
         }
+    }
+    sys.obj_l = @intCast(obj_l);
+
+    var obj_base: i64 = 0;
+    for (0..rank) |r| {
+        obj_base += @as(i64, rem_arr[r]) * @divExact(sys.obj_l, @as(i64, sys.denom[r]));
+    }
+
+    for (0..n_free) |f| {
+        var lv = &sys.levels[f];
+        lv.n_pos = 0;
+        lv.n_neg = 0;
+        lv.n_zero = 0;
+        var col_arr: [16]i32 = @splat(0);
+        var slope: i64 = sys.obj_l;
+        const fc = free_cols[f];
+        for (0..rank) |r| {
+            const c = mat[r][fc];
+            col_arr[r] = c;
+            if (c > 0) {
+                lv.pos_r[lv.n_pos] = @intCast(r);
+                lv.n_pos += 1;
+            } else if (c < 0) {
+                lv.neg_r[lv.n_neg] = @intCast(r);
+                lv.n_neg += 1;
+            } else {
+                lv.zero_r[lv.n_zero] = @intCast(r);
+                lv.n_zero += 1;
+            }
+            if (c != 0) {
+                slope -= @as(i64, c) * @divExact(sys.obj_l, @as(i64, sys.denom[r]));
+            }
+        }
+        lv.coef_col = col_arr;
+        sys.obj_slope[f] = slope;
+    }
+
+    for (0..rank) |r| {
         var acc: i32 = 0;
         var f = n_free;
         while (f > 0) {
             f -= 1;
-            sys.max_add[r][f] = acc;
-            if (sys.coef[r][f] < 0) acc += (-sys.coef[r][f]) * sys.free_ub[f];
+            sys.levels[f].max_add[r] = acc;
+            const c = mat[r][free_cols[f]];
+            if (c < 0) acc += (-c) * sys.free_ub[f];
+        }
+    }
+    {
+        var acc: i64 = 0;
+        var f = n_free;
+        while (f > 0) {
+            f -= 1;
+            sys.min_obj_rem[f] = acc;
+            if (sys.obj_slope[f] < 0) acc += sys.obj_slope[f] * @as(i64, sys.free_ub[f]);
         }
     }
 
-    // Exact sign of 1 - sum_r (coef[r][last] / denom[r]).
-    var s_num: i64 = 1;
-    var s_den: i64 = 1;
-    const last = n_free - 1;
-    for (0..rank) |r| {
-        const c: i64 = sys.coef[r][last];
-        if (c == 0) continue;
-        const d: i64 = sys.denom[r];
-        s_num = s_num * d - c * s_den;
-        s_den = s_den * d;
-        const g: i64 = @intCast(gcdU32(@intCast(@abs(s_num)), @intCast(@abs(s_den))));
-        s_num = @divExact(s_num, g);
-        s_den = @divExact(s_den, g);
-    }
-    sys.last_slope_neg = s_num < 0;
-
-    sys.search(0, 0, &rem);
+    sys.search(0, obj_base, rem_arr);
     return @intCast(sys.best);
 }
 
