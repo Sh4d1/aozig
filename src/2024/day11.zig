@@ -176,44 +176,142 @@ pub fn parse(input: []const u8) !T {
 fn forwardSteps(comptime Int: type, g: T, steps: usize, ring: *[4][]Int) void {
     const n = g.pairs.len;
     for (0..4) |r| @memset(ring[r][0..n], 0);
-    var act: [4][4096]u16 = undefined;
-    var act_len: [4]usize = .{ 0, 0, 0, 0 };
-
-    for (g.init_ids) |id| {
-        if (ring[0][id] == 0) {
-            act[0][act_len[0]] = id;
-            act_len[0] += 1;
-        }
-        ring[0][id] += 1;
-    }
+    var act1: [4][4096]u16 = undefined;
+    var act2: [4][4096]u16 = undefined;
+    var act3: [4][4096]u16 = undefined;
+    var len1: [4]usize = .{ 0, 0, 0, 0 };
+    var len2: [4]usize = .{ 0, 0, 0, 0 };
+    var len3: [4]usize = .{ 0, 0, 0, 0 };
 
     const pairs = g.pairs;
     const c1 = g.c1;
     const c2 = g.c2;
 
+    for (g.init_ids) |id| {
+        if (ring[0][id] == 0) {
+            if (id < c1) {
+                act1[0][len1[0]] = id;
+                len1[0] += 1;
+            } else if (id < c2) {
+                act2[0][len2[0]] = id;
+                len2[0] += 1;
+            } else {
+                act3[0][len3[0]] = id;
+                len3[0] += 1;
+            }
+        }
+        ring[0][id] += 1;
+    }
+
     for (0..steps) |t| {
         const s0 = t & 3;
         const cur = ring[s0];
-        if (t < 26) {
-            const len = act_len[s0];
-            act_len[s0] = 0;
-            for (act[s0][0..len]) |id| {
+        if (t < 28) {
+            const ds1 = (t + 1) & 3;
+            const ds2 = (t + 2) & 3;
+            const ds3 = (t + 3) & 3;
+            const r1 = ring[ds1];
+            const r2 = ring[ds2];
+            const r3 = ring[ds3];
+
+            for (act1[s0][0..len1[s0]]) |id| {
                 const c = cur[id];
                 cur[id] = 0;
                 const p = pairs[id];
-                const ds: usize = if (id < c1) (t + 1) & 3 else if (id < c2) (t + 2) & 3 else (t + 3) & 3;
-                const dst = ring[ds];
-                if (dst[p.n1] == 0) {
-                    act[ds][act_len[ds]] = p.n1;
-                    act_len[ds] += 1;
+                if (r1[p.n1] == 0) {
+                    if (p.n1 < c1) {
+                        act1[ds1][len1[ds1]] = p.n1;
+                        len1[ds1] += 1;
+                    } else if (p.n1 < c2) {
+                        act2[ds1][len2[ds1]] = p.n1;
+                        len2[ds1] += 1;
+                    } else {
+                        act3[ds1][len3[ds1]] = p.n1;
+                        len3[ds1] += 1;
+                    }
                 }
-                dst[p.n1] += c;
-                if (dst[p.n2] == 0) {
-                    act[ds][act_len[ds]] = p.n2;
-                    act_len[ds] += 1;
+                r1[p.n1] += c;
+                if (r1[p.n2] == 0) {
+                    if (p.n2 < c1) {
+                        act1[ds1][len1[ds1]] = p.n2;
+                        len1[ds1] += 1;
+                    } else if (p.n2 < c2) {
+                        act2[ds1][len2[ds1]] = p.n2;
+                        len2[ds1] += 1;
+                    } else {
+                        act3[ds1][len3[ds1]] = p.n2;
+                        len3[ds1] += 1;
+                    }
                 }
-                dst[p.n2] += c;
+                r1[p.n2] += c;
             }
+            len1[s0] = 0;
+
+            for (act2[s0][0..len2[s0]]) |id| {
+                const c = cur[id];
+                cur[id] = 0;
+                const p = pairs[id];
+                if (r2[p.n1] == 0) {
+                    if (p.n1 < c1) {
+                        act1[ds2][len1[ds2]] = p.n1;
+                        len1[ds2] += 1;
+                    } else if (p.n1 < c2) {
+                        act2[ds2][len2[ds2]] = p.n1;
+                        len2[ds2] += 1;
+                    } else {
+                        act3[ds2][len3[ds2]] = p.n1;
+                        len3[ds2] += 1;
+                    }
+                }
+                r2[p.n1] += c;
+                if (r2[p.n2] == 0) {
+                    if (p.n2 < c1) {
+                        act1[ds2][len1[ds2]] = p.n2;
+                        len1[ds2] += 1;
+                    } else if (p.n2 < c2) {
+                        act2[ds2][len2[ds2]] = p.n2;
+                        len2[ds2] += 1;
+                    } else {
+                        act3[ds2][len3[ds2]] = p.n2;
+                        len3[ds2] += 1;
+                    }
+                }
+                r2[p.n2] += c;
+            }
+            len2[s0] = 0;
+
+            for (act3[s0][0..len3[s0]]) |id| {
+                const c = cur[id];
+                cur[id] = 0;
+                const p = pairs[id];
+                if (r3[p.n1] == 0) {
+                    if (p.n1 < c1) {
+                        act1[ds3][len1[ds3]] = p.n1;
+                        len1[ds3] += 1;
+                    } else if (p.n1 < c2) {
+                        act2[ds3][len2[ds3]] = p.n1;
+                        len2[ds3] += 1;
+                    } else {
+                        act3[ds3][len3[ds3]] = p.n1;
+                        len3[ds3] += 1;
+                    }
+                }
+                r3[p.n1] += c;
+                if (r3[p.n2] == 0) {
+                    if (p.n2 < c1) {
+                        act1[ds3][len1[ds3]] = p.n2;
+                        len1[ds3] += 1;
+                    } else if (p.n2 < c2) {
+                        act2[ds3][len2[ds3]] = p.n2;
+                        len2[ds3] += 1;
+                    } else {
+                        act3[ds3][len3[ds3]] = p.n2;
+                        len3[ds3] += 1;
+                    }
+                }
+                r3[p.n2] += c;
+            }
+            len3[s0] = 0;
         } else {
             const r1 = ring[(t + 1) & 3];
             const r2 = ring[(t + 2) & 3];
@@ -327,9 +425,9 @@ const P2Ctx = struct {
 
 fn p2Worker(ctx: P2Ctx, tid: usize, _: usize) void {
     if (tid == 0) {
-        backwardSteps(ctx.g, 37, ctx.w_ring);
+        backwardSteps(ctx.g, 36, ctx.w_ring);
     } else {
-        forwardSteps(u32, ctx.g, 38, ctx.f_ring);
+        forwardSteps(u32, ctx.g, 39, ctx.f_ring);
     }
 }
 
@@ -346,16 +444,16 @@ pub fn solve2(g: T) !u64 {
     if (n >= 256) {
         pool.runLimited(2, P2Ctx{ .g = g, .f_ring = &f_ring, .w_ring = &w_ring }, p2Worker);
     } else {
-        forwardSteps(u32, g, 38, &f_ring);
-        backwardSteps(g, 37, &w_ring);
+        forwardSteps(u32, g, 39, &f_ring);
+        backwardSteps(g, 36, &w_ring);
     }
 
-    const f0 = f_ring[38 & 3];
-    const f1 = f_ring[39 & 3];
-    const f2 = f_ring[40 & 3];
-    const w0 = w_ring[37 & 3];
-    const w1 = w_ring[36 & 3];
-    const w2 = w_ring[35 & 3];
+    const f0 = f_ring[39 & 3];
+    const f1 = f_ring[40 & 3];
+    const f2 = f_ring[41 & 3];
+    const w0 = w_ring[36 & 3];
+    const w1 = w_ring[35 & 3];
+    const w2 = w_ring[34 & 3];
 
     var total: u64 = 0;
     for (0..n) |i| {

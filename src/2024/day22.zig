@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const aozig = @import("aozig");
 const pool = aozig.pool;
 
@@ -10,11 +11,52 @@ const V8u5 = @Vector(8, u5);
 const V8u64 = @Vector(8, u64);
 const V16u16 = @Vector(16, u16);
 
-// Canonical base-10 window key: (p0*10000 + p1*1000 + p2*100 + p3*10 + p4) - min(p0..p4)*11111.
-// Max valid key is 99990 (at least one digit is 0); 100000 is a multiple of 32 u16s (64B cache line).
-const TABLE_SIZE: usize = 100000;
-const TAIL_THRESHOLD: usize = 128;
+const has_avx2 = builtin.cpu.arch == .x86_64 and
+    builtin.zig_backend == .stage2_llvm and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+// Exact bijection from the 40,951 realizable 4-diff windows (d0, d1, d2, d3) onto 0..40,950.
+// Rounded to 40,960 (1280 * 32 u16s) for 64B cache-line / AVX2 alignment (81.9 KB per worker).
+const TABLE_SIZE: usize = 40960;
 const P2_BLOCK_ELEMS: usize = 1024;
+const MAX_WORKERS: usize = 19;
+const MAX_BUYERS_PER_WORKER: usize = 220; // 220 * 9 = 1980 <= 2047 (u11 max)
+
+const triple_base32: [6859]u32 align(64) = blk: {
+    @setEvalBranchQuota(50_000);
+    var base: [6859]u32 = @splat(0);
+    var offset: u32 = 0;
+    for (0..19) |d0s| {
+        const d0: i32 = @as(i32, @intCast(d0s)) - 9;
+        for (0..19) |d1s| {
+            const d1: i32 = @as(i32, @intCast(d1s)) - 9;
+            for (0..19) |d2s| {
+                const d2: i32 = @as(i32, @intCast(d2s)) - 9;
+                const s1: i32 = d0;
+                const s2: i32 = d0 + d1;
+                const s3: i32 = s2 + d2;
+                const mn3: i32 = @min(@min(@as(i32, 0), s1), @min(s2, s3));
+                const mx3: i32 = @max(@max(@as(i32, 0), s1), @max(s2, s3));
+                if (mx3 - mn3 <= 9) {
+                    const lo: u32 = @intCast(mx3 - s3);
+                    const count: u32 = @intCast(19 - (mx3 - mn3));
+                    const t = (d0s * 19 + d1s) * 19 + d2s;
+                    base[t] = offset -% lo;
+                    offset += count;
+                }
+            }
+        }
+    }
+    if (offset != 40951) @compileError("expected exactly 40951 valid 4-diff tuples");
+    break :blk base;
+};
+
+const triple_base16: [6859]u16 align(64) = blk: {
+    @setEvalBranchQuota(10_000);
+    var b: [6859]u16 = undefined;
+    for (0..6859) |i| b[i] = @truncate(triple_base32[i]);
+    break :blk b;
+};
 
 // Persistent per-worker packed tables: 5-bit epoch (1..31 << 11) | 11-bit running total (0..2047).
 // Zeroed in-place during Phase 2 SIMD reduction so subsequent calls start clean.
@@ -22,28 +64,24 @@ var worker_packed: [pool.max_workers][TABLE_SIZE]u16 align(64) = std.mem.zeroes(
 
 pub fn parse(input: []const u8) !T {
     const out = try alloc.alloc(u32, input.len / 2 + 16);
-    var n: usize = 0;
-    const ptr = input.ptr;
-    const len = input.len;
-    var i: usize = 0;
-    while (i < len) {
-        var c = ptr[i];
+    var p = input.ptr;
+    const end = p + input.len;
+    var dst = out.ptr;
+    while (@intFromPtr(p) < @intFromPtr(end)) {
+        const c = p[0];
         if (c < '0') {
-            i += 1;
+            p += 1;
             continue;
         }
         var v: u32 = c - '0';
-        i += 1;
-        while (i < len) {
-            c = ptr[i];
-            if (c < '0') break;
-            v = v * 10 + (c - '0');
-            i += 1;
+        p += 1;
+        while (@intFromPtr(p) < @intFromPtr(end) and p[0] >= '0') : (p += 1) {
+            v = v * 10 + (p[0] - '0');
         }
-        out[n] = v;
-        n += 1;
+        dst[0] = v;
+        dst += 1;
     }
-    return out[0..n];
+    return out[0 .. dst - out.ptr];
 }
 
 inline fn stepScalar(s_in: u32) u32 {
@@ -148,18 +186,44 @@ pub fn solve1(buyers: T) !u64 {
 }
 
 inline fn mod10Simd(s: V8) V8 {
-    const magic: V8u64 = @splat(429496730);
-    const sh32: @Vector(8, u6) = @splat(32);
     const sh3: V8u5 = @splat(3);
     const sh1: V8u5 = @splat(1);
+    if (comptime has_avx2) {
+        const magic: V8 = @splat(429496730);
+        const q: V8 = asm (
+            \\vpmuludq %[magic], %[s], %%ymm0
+            \\vpsrldq $4, %[s], %%ymm1
+            \\vpmuludq %[magic], %%ymm1, %%ymm1
+            \\vpsrldq $4, %%ymm0, %%ymm0
+            \\vpblendd $0xAA, %%ymm1, %%ymm0, %[q]
+            : [q] "=x" (-> V8),
+            : [s] "x" (s),
+              [magic] "x" (magic),
+            : .{ .ymm0 = true, .ymm1 = true });
+        return s - ((q << sh3) + (q << sh1));
+    }
+    const magic: V8u64 = @splat(429496730);
+    const sh32: @Vector(8, u6) = @splat(32);
     const q: V8 = @truncate((@as(V8u64, s) * magic) >> sh32);
     return s - ((q << sh3) + (q << sh1));
 }
 
-inline fn mul10Shift(x: V8) V8 {
-    const sh3: V8u5 = @splat(3);
+inline fn mul19Shift(x: V8) V8 {
+    const sh4: V8u5 = @splat(4);
     const sh1: V8u5 = @splat(1);
-    return (x << sh3) + (x << sh1);
+    return (x << sh4) + (x << sh1) + x;
+}
+
+inline fn gatherTripleBase(idx: V8) V8 {
+    var mask: V8 = @splat(@as(u32, 0x80000000));
+    var out: V8 = undefined;
+    asm volatile ("vpgatherdd %[mask], (%[base], %[idx], 4), %[out]"
+        : [out] "=&x" (out),
+          [mask] "+&x" (mask),
+        : [base] "r" (&triple_base32),
+          [idx] "x" (idx),
+        : .{ .memory = true });
+    return out;
 }
 
 inline fn transpose8x8(rows: [8]V8) [8]V8 {
@@ -193,32 +257,40 @@ inline fn transpose8x8(rows: [8]V8) [8]V8 {
     };
 }
 
-fn gen16Transposed(sa: V8, sb: V8, out: *[16][2000]u32) void {
+fn gen16Dense(sa: V8, sb: V8, out: *[16][2000]u32) void {
+    const c9: V8 = @splat(9);
     const sh4: V8u5 = @splat(4);
-    const c10000: V8 = @splat(10000);
-    const c11111: V8 = @splat(11111);
-    const c1000: V8 = @splat(1000);
-    const c100: V8 = @splat(100);
-    const c10: V8 = @splat(10);
+    const sh9: V8u5 = @splat(9);
+    const mask16: V8 = @splat(0xFFFF);
 
     var s0 = sa;
     var s1 = sb;
-    var a0 = mod10Simd(s0);
-    var b0 = mod10Simd(s1);
+    const a0 = mod10Simd(s0);
+    const b0 = mod10Simd(s1);
     s0 = stepSimd(s0);
     s1 = stepSimd(s1);
-    var a1 = mod10Simd(s0);
-    var b1 = mod10Simd(s1);
+    const a1 = mod10Simd(s0);
+    const b1 = mod10Simd(s1);
     s0 = stepSimd(s0);
     s1 = stepSimd(s1);
-    var a2 = mod10Simd(s0);
-    var b2 = mod10Simd(s1);
+    const a2 = mod10Simd(s0);
+    const b2 = mod10Simd(s1);
     s0 = stepSimd(s0);
     s1 = stepSimd(s1);
-    var a3 = mod10Simd(s0);
-    var b3 = mod10Simd(s1);
-    var rka = a0 * c1000 + a1 * c100 + a2 * c10 + a3;
-    var rkb = b0 * c1000 + b1 * c100 + b2 * c10 + b3;
+    var ap = mod10Simd(s0);
+    var bp = mod10Simd(s1);
+
+    const ad0 = a1 + c9 - a0;
+    const ad1 = a2 + c9 - a1;
+    var ad2 = ap + c9 - a2;
+    var apair = mul19Shift(ad1) + ad2;
+    var at = mul19Shift(mul19Shift(ad0) + ad1) + ad2;
+
+    const bd0 = b1 + c9 - b0;
+    const bd1 = b2 + c9 - b1;
+    var bd2 = bp + c9 - b2;
+    var bpair = mul19Shift(bd1) + bd2;
+    var bt = mul19Shift(mul19Shift(bd0) + bd1) + bd2;
 
     var rows_a: [8]V8 = undefined;
     var rows_b: [8]V8 = undefined;
@@ -229,22 +301,25 @@ fn gen16Transposed(sa: V8, sb: V8, out: *[16][2000]u32) void {
             s1 = stepSimd(s1);
             const na = mod10Simd(s0);
             const nb = mod10Simd(s1);
-            rka = mul10Shift(rka) + na;
-            rkb = mul10Shift(rkb) + nb;
-            const ma = @min(@min(a0, a1), @min(a2, @min(a3, na)));
-            const mb = @min(@min(b0, b1), @min(b2, @min(b3, nb)));
-            rows_a[u] = ((rka - ma * c11111) << sh4) | na;
-            rows_b[u] = ((rkb - mb * c11111) << sh4) | nb;
-            rka -= a0 * c10000;
-            rkb -= b0 * c10000;
-            a0 = a1;
-            a1 = a2;
-            a2 = a3;
-            a3 = na;
-            b0 = b1;
-            b1 = b2;
-            b2 = b3;
-            b3 = nb;
+            const ad3 = na + c9 - ap;
+            const bd3 = nb + c9 - bp;
+            ap = na;
+            bp = nb;
+            if (comptime has_avx2) {
+                const ka = (gatherTripleBase(at) +% ad3) & mask16;
+                const kb = (gatherTripleBase(bt) +% bd3) & mask16;
+                rows_a[u] = (ka << sh4) | na;
+                rows_b[u] = (kb << sh4) | nb;
+            } else {
+                rows_a[u] = (at << sh9) | (ad3 << sh4) | na;
+                rows_b[u] = (bt << sh9) | (bd3 << sh4) | nb;
+            }
+            at = mul19Shift(apair) + ad3;
+            bt = mul19Shift(bpair) + bd3;
+            apair = mul19Shift(ad2) + ad3;
+            bpair = mul19Shift(bd2) + bd3;
+            ad2 = ad3;
+            bd2 = bd3;
         }
         const ca = transpose8x8(rows_a);
         const cb = transpose8x8(rows_b);
@@ -259,85 +334,70 @@ fn gen16Transposed(sa: V8, sb: V8, out: *[16][2000]u32) void {
         s1 = stepSimd(s1);
         const na = mod10Simd(s0);
         const nb = mod10Simd(s1);
-        rka = mul10Shift(rka) + na;
-        rkb = mul10Shift(rkb) + nb;
-        const ma = @min(@min(a0, a1), @min(a2, @min(a3, na)));
-        const mb = @min(@min(b0, b1), @min(b2, @min(b3, nb)));
-        const va: [8]u32 = ((rka - ma * c11111) << sh4) | na;
-        const vb: [8]u32 = ((rkb - mb * c11111) << sh4) | nb;
+        const ad3 = na + c9 - ap;
+        const bd3 = nb + c9 - bp;
+        ap = na;
+        bp = nb;
+        const va: [8]u32 = if (comptime has_avx2)
+            (((gatherTripleBase(at) +% ad3) & mask16) << sh4) | na
+        else
+            (at << sh9) | (ad3 << sh4) | na;
+        const vb: [8]u32 = if (comptime has_avx2)
+            (((gatherTripleBase(bt) +% bd3) & mask16) << sh4) | nb
+        else
+            (bt << sh9) | (bd3 << sh4) | nb;
         inline for (0..8) |lane| {
             out[lane][out_col] = va[lane];
             out[lane + 8][out_col] = vb[lane];
         }
         out_col += 1;
-        rka -= a0 * c10000;
-        rkb -= b0 * c10000;
-        a0 = a1;
-        a1 = a2;
-        a2 = a3;
-        a3 = na;
-        b0 = b1;
-        b1 = b2;
-        b2 = b3;
-        b3 = nb;
+        at = mul19Shift(apair) + ad3;
+        bt = mul19Shift(bpair) + bd3;
+        apair = mul19Shift(ad2) + ad3;
+        bpair = mul19Shift(bd2) + bd3;
+        ad2 = ad3;
+        bd2 = bd3;
     }
 }
 
-inline fn gen8Transposed(seeds: V8, out: *[8][2000]u32) void {
-    const c10000: V8 = @splat(10000);
-    const c11111: V8 = @splat(11111);
+fn gen8Dense(seeds: V8, out: *[8][2000]u32) void {
+    const c9: V8 = @splat(9);
     const sh4: V8u5 = @splat(4);
+    const sh9: V8u5 = @splat(9);
+    const mask16: V8 = @splat(0xFFFF);
 
     var s = seeds;
-    var p0 = mod10Simd(s);
+    const p0 = mod10Simd(s);
     s = stepSimd(s);
-    var p1 = mod10Simd(s);
+    const p1 = mod10Simd(s);
     s = stepSimd(s);
-    var p2 = mod10Simd(s);
+    const p2 = mod10Simd(s);
     s = stepSimd(s);
-    var p3 = mod10Simd(s);
-    s = stepSimd(s);
-    var p4 = mod10Simd(s);
+    var prev_p = mod10Simd(s);
 
-    var raw_key = p0 * c10000 + p1 * @as(V8, @splat(1000)) + p2 * @as(V8, @splat(100)) + p3 * @as(V8, @splat(10)) + p4;
+    const d0s = p1 + c9 - p0;
+    const d1s = p2 + c9 - p1;
+    var d2s = prev_p + c9 - p2;
+    var pair = mul19Shift(d1s) + d2s;
+    var t = mul19Shift(mul19Shift(d0s) + d1s) + d2s;
+
     var rows: [8]V8 = undefined;
-    {
-        const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-        rows[0] = ((raw_key - m * c11111) << sh4) | p4;
-    }
-
-    inline for (0..7) |u| {
-        s = stepSimd(s);
-        const np = mod10Simd(s);
-        raw_key = mul10Shift(raw_key - p0 * c10000) + np;
-        p0 = p1;
-        p1 = p2;
-        p2 = p3;
-        p3 = p4;
-        p4 = np;
-        const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-        rows[u + 1] = ((raw_key - m * c11111) << sh4) | np;
-    }
-    {
-        const cols = transpose8x8(rows);
-        inline for (0..8) |lane| {
-            out[lane][0..8].* = cols[lane];
-        }
-    }
-
-    var out_col: usize = 8;
-    for (0..248) |_| {
+    var out_col: usize = 0;
+    for (0..249) |_| {
         inline for (0..8) |u| {
             s = stepSimd(s);
             const np = mod10Simd(s);
-            raw_key = mul10Shift(raw_key - p0 * c10000) + np;
-            p0 = p1;
-            p1 = p2;
-            p2 = p3;
-            p3 = p4;
-            p4 = np;
-            const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-            rows[u] = ((raw_key - m * c11111) << sh4) | np;
+            const d3s = np + c9 - prev_p;
+            prev_p = np;
+            if (comptime has_avx2) {
+                const k = (gatherTripleBase(t) +% d3s) & mask16;
+                rows[u] = (k << sh4) | np;
+            } else {
+                rows[u] = (t << sh9) | (d3s << sh4) | np;
+            }
+            t = mul19Shift(pair) + d3s;
+            pair = mul19Shift(d2s) + d3s;
+            d2s = d3s;
         }
         const cols = transpose8x8(rows);
         inline for (0..8) |lane| {
@@ -345,22 +405,22 @@ inline fn gen8Transposed(seeds: V8, out: *[8][2000]u32) void {
         }
         out_col += 8;
     }
-
     inline for (0..5) |_| {
         s = stepSimd(s);
         const np = mod10Simd(s);
-        raw_key = mul10Shift(raw_key - p0 * c10000) + np;
-        p0 = p1;
-        p1 = p2;
-        p2 = p3;
-        p3 = p4;
-        p4 = np;
-        const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-        const val: [8]u32 = ((raw_key - m * c11111) << sh4) | np;
+        const d3s = np + c9 - prev_p;
+        prev_p = np;
+        const val: [8]u32 = if (comptime has_avx2)
+            (((gatherTripleBase(t) +% d3s) & mask16) << sh4) | np
+        else
+            (t << sh9) | (d3s << sh4) | np;
         inline for (0..8) |lane| {
             out[lane][out_col] = val[lane];
         }
         out_col += 1;
+        t = mul19Shift(pair) + d3s;
+        pair = mul19Shift(d2s) + d3s;
+        d2s = d3s;
     }
 }
 
@@ -378,33 +438,30 @@ fn solve2Scalar(buyers: T) !u32 {
     for (buyers, 0..) |b, i| {
         const buyer_id: u32 = @intCast(i + 1);
         var s = b;
-        var p0 = s % 10;
+        const p0 = s % 10;
         s = stepScalar(s);
-        var p1 = s % 10;
+        const p1 = s % 10;
         s = stepScalar(s);
-        var p2 = s % 10;
+        const p2 = s % 10;
         s = stepScalar(s);
-        var p3 = s % 10;
-        s = stepScalar(s);
-        var p4 = s % 10;
+        var prev_p = s % 10;
 
-        var raw_key = p0 * 10000 + p1 * 1000 + p2 * 100 + p3 * 10 + p4;
-        {
-            const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-            updateTableScalar(table, raw_key - m * 11111, p4, buyer_id);
-        }
+        const d0s = p1 + 9 - p0;
+        const d1s = p2 + 9 - p1;
+        var d2s = prev_p + 9 - p2;
+        var pair = d1s * 19 + d2s;
+        var t = (d0s * 19 + d1s) * 19 + d2s;
 
-        for (0..1996) |_| {
+        for (0..1997) |_| {
             s = stepScalar(s);
             const np = s % 10;
-            raw_key = (raw_key - p0 * 10000) * 10 + np;
-            p0 = p1;
-            p1 = p2;
-            p2 = p3;
-            p3 = p4;
-            p4 = np;
-            const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-            updateTableScalar(table, raw_key - m * 11111, np, buyer_id);
+            const d3s = np + 9 - prev_p;
+            prev_p = np;
+            const key: usize = triple_base16[t] +% @as(u16, @intCast(d3s));
+            updateTableScalar(table, key, np, buyer_id);
+            t = pair * 19 + d3s;
+            pair = d2s * 19 + d3s;
+            d2s = d3s;
         }
     }
 
@@ -440,38 +497,6 @@ inline fn updateTableU16(table: *[TABLE_SIZE]u16, key: usize, price: u16, buyer_
     table[key] = buyer_hi | ((entry & 0x07FF) + (price & mask));
 }
 
-inline fn processScalarBuyer(table: *[TABLE_SIZE]u16, seed: u32, buyer_hi: u16) void {
-    var s = seed;
-    var p0 = s % 10;
-    s = stepScalar(s);
-    var p1 = s % 10;
-    s = stepScalar(s);
-    var p2 = s % 10;
-    s = stepScalar(s);
-    var p3 = s % 10;
-    s = stepScalar(s);
-    var p4 = s % 10;
-
-    var raw_key = p0 * 10000 + p1 * 1000 + p2 * 100 + p3 * 10 + p4;
-    {
-        const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-        updateTableU16(table, raw_key - m * 11111, @intCast(p4), buyer_hi);
-    }
-
-    for (0..1996) |_| {
-        s = stepScalar(s);
-        const np = s % 10;
-        raw_key = (raw_key - p0 * 10000) * 10 + np;
-        p0 = p1;
-        p1 = p2;
-        p2 = p3;
-        p3 = p4;
-        p4 = np;
-        const m = @min(@min(p0, p1), @min(p2, @min(p3, p4)));
-        updateTableU16(table, raw_key - m * 11111, @intCast(np), buyer_hi);
-    }
-}
-
 const ParallelCtx = struct {
     buyers: T,
     next_buyer: std.atomic.Value(usize) align(64) = .init(0),
@@ -483,27 +508,30 @@ const ParallelCtx = struct {
         const table = &worker_packed[tid];
         var buf: [16][2000]u32 align(32) = undefined;
         var epoch: u32 = 1;
+        var buyers_done: usize = 0;
 
-        while (true) {
+        while (buyers_done < MAX_BUYERS_PER_WORKER) {
             const cur = self.next_buyer.load(.monotonic);
             if (cur >= self.buyers.len) break;
             const rem = self.buyers.len - cur;
-            const ch: usize = if (rem > 224 and tid < 6) 16 else if (rem > 64) 8 else 4;
+            const want: usize = if (rem > 224 and tid < 6) 16 else if (rem > 64) 8 else 4;
+            const ch = @min(want, MAX_BUYERS_PER_WORKER - buyers_done);
             const start = self.next_buyer.fetchAdd(ch, .monotonic);
             if (start >= self.buyers.len) break;
             const end = @min(start + ch, self.buyers.len);
             const count = end - start;
+            buyers_done += count;
 
             if (count > 8) {
                 var sa: [8]u32 = @splat(0);
                 var sb: [8]u32 = @splat(0);
                 @memcpy(sa[0..8], self.buyers[start .. start + 8]);
                 @memcpy(sb[0 .. count - 8], self.buyers[start + 8 .. end]);
-                gen16Transposed(sa, sb, &buf);
+                gen16Dense(sa, sb, &buf);
             } else {
                 var sa: [8]u32 = @splat(0);
                 @memcpy(sa[0..count], self.buyers[start..end]);
-                gen8Transposed(sa, @ptrCast(&buf));
+                gen8Dense(sa, @ptrCast(&buf));
             }
 
             for (0..count) |lane| {
@@ -519,12 +547,20 @@ const ParallelCtx = struct {
                 while (idx + 4 <= 1997) : (idx += 4) {
                     inline for (0..4) |u| {
                         const pv = entries[idx + u];
-                        updateTableU16(table, pv >> 4, @intCast(pv & 0xF), buyer_hi);
+                        const key: usize = if (comptime has_avx2)
+                            pv >> 4
+                        else
+                            triple_base16[pv >> 9] +% @as(u16, @intCast((pv >> 4) & 0x1F));
+                        updateTableU16(table, key, @intCast(pv & 0xF), buyer_hi);
                     }
                 }
                 while (idx < 1997) : (idx += 1) {
                     const pv = entries[idx];
-                    updateTableU16(table, pv >> 4, @intCast(pv & 0xF), buyer_hi);
+                    const key: usize = if (comptime has_avx2)
+                        pv >> 4
+                    else
+                        triple_base16[pv >> 9] +% @as(u16, @intCast((pv >> 4) & 0x1F));
+                    updateTableU16(table, key, @intCast(pv & 0xF), buyer_hi);
                 }
             }
         }
@@ -567,16 +603,16 @@ const ParallelCtx = struct {
 };
 
 pub fn solve2(buyers: T) !u32 {
-    if (buyers.len < 64 or buyers.len > 2500) {
+    const used_workers = @min(MAX_WORKERS, pool.workerCount());
+    if (buyers.len < 64 or buyers.len > 2500 or buyers.len > used_workers * MAX_BUYERS_PER_WORKER) {
         return solve2Scalar(buyers);
     }
 
     var ctx = ParallelCtx{ .buyers = buyers };
-    pool.runLimited(18, &ctx, ParallelCtx.work);
+    pool.runLimited(MAX_WORKERS, &ctx, ParallelCtx.work);
 
-    const used = @min(@as(usize, 18), pool.workerCount());
     var best: u32 = 0;
-    for (0..used) |w| {
+    for (0..used_workers) |w| {
         if (ctx.worker_max[w] > best) best = ctx.worker_max[w];
     }
     return best;

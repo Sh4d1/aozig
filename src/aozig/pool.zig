@@ -118,7 +118,8 @@ fn discoverCpuOrder(n: usize) void {
         infos[c] = .{ .cpu = @intCast(c), .freq = freq, .is_ht = is_ht };
     }
 
-    // Sort: primary physical cores first, then by highest max frequency, then lowest cpu id.
+    // Sort: primary physical cores first, then by highest max frequency;
+    // primary cores ascending by cpu id, HT siblings descending so main thread's HT sibling is last.
     for (1..n) |i| {
         const key = infos[i];
         var j = i;
@@ -128,6 +129,8 @@ fn discoverCpuOrder(n: usize) void {
                 !key.is_ht
             else if (key.freq != prev.freq)
                 key.freq > prev.freq
+            else if (key.is_ht)
+                key.cpu > prev.cpu
             else
                 key.cpu < prev.cpu;
             if (!key_better) break;
